@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.3.0](https://github.com/carvalinh0/spacejunk/compare/v1.2.0...v1.3.0) - 2026-11-30
+
+### Added
+
+- release a binary for 32-bit ARM (armv7, QNAP NAS) ([#30](https://github.com/carvalinh0/spacejunk/pull/30))
+
+### Other
+
+- Fix image reference and capitalization in README
+
 ## [1.2.0](https://github.com/carvalinh0/spacejunk/compare/v1.1.0...v1.2.0) - 2026-11-18
 
 ### Added
