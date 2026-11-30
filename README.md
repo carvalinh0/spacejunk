@@ -197,7 +197,7 @@ Automated with [release-plz](https://release-plz.dev) (`.github/workflows/releas
 Use [Conventional Commits](https://www.conventionalcommits.org/):
 `fix:` makes a patch, `feat:` a minor, `feat!:` a major. Every push to `main` opens/updates a release
 PR with the new version and the CHANGELOG; merging it creates the tag, publishes the crate to crates.io
-and attaches the Linux (x86_64/arm64, static), macOS (Intel/Apple Silicon) and Windows (x64/arm64)
+and attaches the Linux (x86_64/arm64/armv7, static; armv7 is for 32-bit ARM NAS such as QNAP), macOS (Intel/Apple Silicon) and Windows (x64/arm64)
 binaries to the GitHub Release, each with its `.sha256`. The same run builds the Microsoft Store
 bundle (`packaging/msix/`) as a workflow artifact: upload its `.msixupload` in Partner Center.
 
