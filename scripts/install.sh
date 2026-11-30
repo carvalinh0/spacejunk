@@ -29,16 +29,24 @@ install_with_cargo() {
 
 detect_target() {
     case "$(uname -s)" in
-        Linux) os="unknown-linux-musl" ;;
-        Darwin) os="apple-darwin" ;;
+        Linux) linux=1 ;;
+        Darwin) linux=0 ;;
         *) fail "unsupported system $(uname -s); on Windows use install.ps1" ;;
     esac
     case "$(uname -m)" in
         x86_64 | amd64) arch="x86_64" ;;
         aarch64 | arm64) arch="aarch64" ;;
+        # 32-bit ARM (QNAP NAS): the musl build is static, so it does not depend on the NAS's glibc.
+        armv7l | armv7) arch="armv7" ;;
         *) fail "unsupported CPU $(uname -m)" ;;
     esac
-    echo "$arch-$os"
+    if [ "$linux" = 0 ]; then
+        echo "$arch-apple-darwin"
+    elif [ "$arch" = armv7 ]; then
+        echo "armv7-unknown-linux-musleabihf"
+    else
+        echo "$arch-unknown-linux-musl"
+    fi
 }
 
 # download URL FILE
