@@ -65,6 +65,14 @@ const PLACES: [(&str, &str); 3] = [
 /// (Cargo's `target/`, among others).
 const CACHE_TAG: &str = "CACHEDIR.TAG";
 
+/// A file whose presence the rules ask about, which a `--slim` scan keeps.
+pub fn is_marker(name: &str) -> bool {
+    name == CACHE_TAG
+        || IN_PROJECTS
+            .iter()
+            .any(|(.., needs)| needs.iter().any(|files| files.contains(&name)))
+}
+
 /// What kind of junk the folder at `path`, inside `parent`, is, if it is.
 pub fn kind(dir: &Node, parent: &Node, path: &Path) -> Option<&'static str> {
     if !dir.is_dir {

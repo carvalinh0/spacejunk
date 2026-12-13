@@ -28,7 +28,10 @@ spacejunk - find what is eating your disk
 USAGE:
     spacejunk            pick a disk in the TUI
     spacejunk <PATH>     scan PATH directly
-    spacejunk --scan <PATH> [N] [--json]
+    spacejunk --slim [PATH]
+                         use less memory: file names are not kept, folders are
+                         read again when opened and searches run on Enter
+    spacejunk --scan <PATH> [N] [--json] [--slim]
                          no TUI: print the N largest entries (default 10),
                          as one line of JSON with --json
 
@@ -38,7 +41,9 @@ OPTIONS:
 ";
 
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let slim = args.iter().any(|a| a == "--slim");
+    args.retain(|a| a != "--slim");
     match args.first().map(String::as_str) {
         Some("-h" | "--help") => {
             print!("{HELP}");
@@ -53,18 +58,18 @@ fn main() -> ExitCode {
             let json = rest.iter().any(|a| a == "--json");
             let top = rest.iter().find(|a| *a != "--json");
             let top = top.and_then(|n| n.parse().ok()).unwrap_or(10);
-            headless(Path::new(&args[1]), top, json)
+            headless(Path::new(&args[1]), top, json, slim)
         }
         Some(p) if p.starts_with('-') => {
             eprintln!("invalid usage: {}\n", args.join(" "));
             eprint!("{HELP}");
             ExitCode::FAILURE
         }
-        start => tui(start.map(PathBuf::from)),
+        start => tui(start.map(PathBuf::from), slim),
     }
 }
 
-fn tui(start: Option<PathBuf>) -> ExitCode {
+fn tui(start: Option<PathBuf>, slim: bool) -> ExitCode {
     let mut terminal = ratatui::init();
     // ratatui's panic hook restores the screen but not mouse capture: left
     // on, every mouse move would print escape codes in the user's shell.
@@ -74,7 +79,7 @@ fn tui(start: Option<PathBuf>) -> ExitCode {
         restore_screen(info);
     }));
     let _ = execute!(io::stdout(), EnableMouseCapture);
-    let res = run(&mut terminal, App::new(start));
+    let res = run(&mut terminal, App::new(start, slim));
     let _ = execute!(io::stdout(), DisableMouseCapture);
     ratatui::restore();
     if let Err(e) = res {
@@ -111,8 +116,8 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
 }
 
 /// Scan without the TUI. Handy for scripts and benchmarks.
-fn headless(path: &Path, top: usize, json: bool) -> ExitCode {
-    let progress = scan::Progress::default();
+fn headless(path: &Path, top: usize, json: bool, slim: bool) -> ExitCode {
+    let progress = scan::Progress::new(slim);
     let start = Instant::now();
     let pool = app::build_pool();
     let root = match scan::Node::root(path) {
@@ -124,6 +129,8 @@ fn headless(path: &Path, top: usize, json: bool) -> ExitCode {
     };
     pool.install(|| scan::scan(path, &root, &progress));
     let elapsed = start.elapsed();
+    // The entries printed include the files directly inside `path`.
+    root.load_files(path, &progress);
     let entries = largest_children(&root, top);
     if json {
         let secs = elapsed.as_secs_f64();
@@ -147,7 +154,7 @@ fn headless(path: &Path, top: usize, json: bool) -> ExitCode {
 }
 
 fn largest_children(root: &scan::Node, top: usize) -> Vec<&scan::Node> {
-    let mut children: Vec<&scan::Node> = root.children().iter().collect();
+    let mut children: Vec<&scan::Node> = root.kids().collect();
     children.sort_unstable_by_key(|c| std::cmp::Reverse(c.size()));
     children.truncate(top);
     children
