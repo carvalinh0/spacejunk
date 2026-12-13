@@ -25,8 +25,9 @@ pub struct Node {
     /// and to every ancestor, so totals are live.
     size: AtomicU64,
     /// Set once, when the directory has been listed; never moves afterwards,
-    /// so worker threads can keep `&Node`s into it.
-    children: OnceLock<Box<[Node]>>,
+    /// so worker threads can keep `&Node`s into it. Boxed, and `None` for a
+    /// file, so the millions of files do not each pay for it.
+    children: Option<Box<OnceLock<Box<[Node]>>>>,
     /// Moved to the trash by the user. Children cannot be taken out of the
     /// slice (see above), so a removed node stays and is skipped.
     removed: AtomicBool,
@@ -39,7 +40,7 @@ impl Node {
             is_dir,
             expanded: AtomicBool::new(false),
             size: AtomicU64::new(size),
-            children: OnceLock::new(),
+            children: is_dir.then(Box::default),
             removed: AtomicBool::new(false),
         }
     }
@@ -58,12 +59,15 @@ impl Node {
 
     /// Children in listing order (unsorted); empty until listed.
     pub fn children(&self) -> &[Node] {
-        self.children.get().map_or(&[], |c| c)
+        self.children
+            .as_ref()
+            .and_then(|c| c.get())
+            .map_or(&[], |c| c)
     }
 
     /// A directory the scanner has not listed yet.
     pub fn is_pending(&self) -> bool {
-        self.is_dir && self.children.get().is_none()
+        self.children.as_ref().is_some_and(|c| c.get().is_none())
     }
 
     pub fn can_expand(&self) -> bool {
@@ -97,7 +101,11 @@ impl Node {
     /// A listed directory holding `children`; its size is theirs.
     pub fn fake_dir(name: &str, children: Vec<Node>) -> Node {
         let dir = Node::new(name.into(), true, children.iter().map(Node::size).sum());
-        let _ = dir.children.set(children.into_boxed_slice());
+        let _ = dir
+            .children
+            .as_ref()
+            .unwrap()
+            .set(children.into_boxed_slice());
         dir
     }
 }
@@ -234,7 +242,10 @@ fn scan_dir(path: &Path, node: &Node, ancestors: &[&Node], ctx: &Ctx) {
     for n in ancestors.iter().copied().chain([node]) {
         n.size.fetch_add(added, Relaxed);
     }
-    let children = node.children.get_or_init(|| nodes.into_boxed_slice());
+    let Some(slot) = &node.children else {
+        return;
+    };
+    let children = slot.get_or_init(|| nodes.into_boxed_slice());
     if subdirs.is_empty() {
         return;
     }
@@ -250,6 +261,12 @@ fn scan_dir(path: &Path, node: &Node, ancestors: &[&Node], ctx: &Ctx) {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn a_node_stays_small() {
+        // Millions of them are kept: files must not pay for what only folders use.
+        assert!(std::mem::size_of::<Node>() <= 40);
+    }
 
     struct TempDir(PathBuf);
     impl TempDir {
