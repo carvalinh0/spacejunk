@@ -5,7 +5,7 @@
 Find out what is eating your disk. A Rust TUI that scans a disk and shows a tree of folders
 from **heaviest to lightest**, updated **live** while the scan runs.
 
-<img width="1920" height="1080" alt="spacejunk-1 2-3-live-scan" src="https://github.com/user-attachments/assets/4f5217cf-8b5a-4111-8ae6-7fa4fe13b0b0" />
+<p align="center"><img src="assets/demo.gif" alt="spacejunk scanning C:\Windows: the tree re-sorts while sizes grow, then the largest files list" width="860"></p>
 
 ## Install
 
@@ -87,9 +87,23 @@ check: the Store updates it.
 ```sh
 spacejunk              # pick a disk (or type a path) on the start screen
 spacejunk ~/projects   # scan a path directly
+spacejunk --slim /     # use less memory (see below)
 spacejunk --scan / 20  # no TUI: print the 20 largest entries
 spacejunk --scan / 20 --json   # the same as one line of JSON, for scripts
 ```
+
+### `--slim`: less memory
+
+`spacejunk --slim [PATH]` keeps only the folders (plus the few files the junk rules ask about) and
+reads the files again from the disk when they are needed. The sizes and the screens are the same,
+with these differences:
+
+- opening a folder reads it again;
+- the search (`/`) runs when you press `Enter`, not on every key;
+- the search and the largest files list (`f`) go through the disk again, which takes longer on slow
+  disks, and while a scan is running the list is only refreshed when it ends.
+
+It also works with `--scan`. Without `--slim` nothing changes.
 
 `--json` prints sizes in bytes:
 
@@ -117,7 +131,7 @@ when it starts (Windows, macOS, GNOME; dark when unknown). Others show their own
 | `←` / `h` | close folder (or jump to the parent) |
 | `Enter` / `Space` | open/close |
 | `o` | show the selected folder or file in the file manager (Explorer, Finder, or the desktop's default on Linux) |
-| `/` | search: files and folders whose name contains what you type (any case), largest first, updated as you type. `Enter` browses the results (`o`, `d` work there), `/` edits the search, `Esc` cancels |
+| `/` | search: files and folders whose name contains what you type (any case), largest first, updated as you type (with `--slim`, on `Enter`). `Enter` browses the results (`o`, `d` work there), `/` edits the search, `Esc` cancels |
 | `f` | largest files: the 1000 biggest files of the scan in one list (`o` shows one, `f`/`Esc` back to the tree) |
 | `c` | junk: caches, build folders and temporary files that programs rebuild when needed, largest first (`d` moves one to the trash, `c`/`Esc` back to the tree). Junk folders are also marked in the tree |
 | `e` | folders that could not be read, with the reason (`o` shows one, `e`/`Esc` back to the tree) |
@@ -164,12 +178,41 @@ download or a rebuild, never data:
 ## Performance
 
 Parallel scan (rayon, 2 threads per core) with atomic counters flushed once per directory.
-Measured with `hyperfine` on a home folder with ~826k entries (16 cores, warm cache):
+A home folder (779k files, 144k folders, 76.6 GiB, ext4 on WSL2, 16 cores), warm cache, without
+crossing filesystems. Each interface was opened in a 140x24 terminal and timed until the whole tree
+was ready to browse; memory is the peak of the process (`VmHWM`). Median of 5 runs:
 
-| | time | memory |
+| Interface | Command | Time | Peak memory |
+|---|---|---|---|
+| **spacejunk** | `spacejunk <dir>` | **0.31 s** | 91 MiB |
+| **spacejunk `--slim`** | `spacejunk --slim <dir>` | **0.31 s** | **33 MiB** |
+| [ncdu](https://dev.yorhel.nl/ncdu) 2.9.1, 32 threads | `ncdu -t 32 -x` | 0.36 s | 55 MiB |
+| [gdu](https://github.com/dundee/gdu) 6.0.0 | `gdu -x` | 0.43 s | 234 MiB |
+| ncdu 2.9.1, default (1 thread) | `ncdu -x` | 2.91 s | 54 MiB |
+| [dua](https://github.com/Byron/dua-cli) 3.1.1 | `dua -x i` | 3.88 s | 96 MiB |
+
+Searching that same tree for `config`, from the last key to the results (median of 5 runs):
+
+| Search | Looks in | Time |
 |---|---|---|
-| `du -s -x` | 3.03 s | 58 MiB |
-| **spacejunk** | **0.23 s** (~13x) | 87 MiB |
+| **spacejunk** `/` (updates as you type) | the whole tree, names containing the text | **63 ms** |
+| spacejunk `--slim` `/` (runs on `Enter`, reads the disk) | the whole tree | about 0.3 s |
+| dua `/` (runs on `Enter`, glob `*config*`) | from the open folder down | 83 ms |
+
+With `--slim`, searching and then opening the largest files list raised the peak to 84 MiB.
+
+gdu's `/` filtered only the open folder in our test, and we found no search in ncdu's help.
+
+Tools without an interface do less work (they print and exit), so they are listed apart:
+
+| Tool | Command | Time | Peak memory |
+|---|---|---|---|
+| [diskus](https://github.com/sharkdp/diskus) 0.9.0 | `diskus` | 0.35 s | 68 MiB |
+| [dust](https://github.com/bootandy/dust) 1.2.8 | `dust -x -P` | 0.56 s | 306 MiB |
+| GNU `du` 9.7 | `du -s -x` | 2.21 s | 8 MiB |
+
+The same applies to the non-interactive modes: for a total only, `dua -x aggregate` (0.20 s) is
+faster than `spacejunk --scan <dir> 0` (0.25 s; 32 MiB of memory with `--slim`, 89 MiB without). These numbers are for this machine and this folder.
 
 About 90% of the time is spent in kernel syscalls (`statx`/`getdents`), so parallelism is what pays off.
 The extra memory is the whole tree, kept for browsing. The scanner fills that tree directly
@@ -180,6 +223,20 @@ On Windows, the whole `C:\` drive (~490k files, 285 GiB) takes ~1.9 s.
 
 > In WSL, Windows drives (`/mnt/c`) go through the 9p protocol and are much slower: use the native
 > `spacejunk.exe` for them (`C:\Program Files`: 9 s through WSL, 0.05 s native).
+
+## Compared with other tools
+
+Features, from each project's documentation, `--help` and release files (December 2026). `—` means
+they were not found there, not that the tool cannot do it. Speed is under [Performance](#performance).
+
+| | spacejunk | [ncdu](https://dev.yorhel.nl/ncdu/man) | [gdu](https://github.com/dundee/gdu) | [dua](https://github.com/Byron/dua-cli) | [dust](https://github.com/bootandy/dust) |
+|---|---|---|---|---|---|
+| Interactive interface | yes | yes | yes, also in a browser | yes (`dua i`) | — (prints a tree) |
+| Largest files list | yes | — | `-t N`, without the interface | — | `-F` |
+| Native Windows | yes | — (links third-party builds) | yes | yes | yes |
+| Delete from the interface | to the trash only | yes | permanent or trash | permanent or trash | — |
+| JSON output | yes | yes, and import | yes, and import | — | yes |
+| Junk / cache finder | yes | — | in the browser interface | yes (`dua clean`) | — |
 
 ## Development
 
