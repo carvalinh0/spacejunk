@@ -105,6 +105,10 @@ spinner. You can browse and open folders while the scan runs. The largest files 
 live too. Key hints that do not fit a narrow terminal are left out of the bottom line; the table
 below has them all.
 
+On terminals with 24-bit color (any Windows console, or `COLORTERM=truecolor`), spacejunk draws
+with its own colors, whatever the terminal's scheme: light or dark, following the system setting
+when it starts (Windows, macOS, GNOME; dark when unknown). Others show their own colors.
+
 | Key | Action |
 |---|---|
 | `p` or `/` (disk list) | type a path to scan (`~` works) |

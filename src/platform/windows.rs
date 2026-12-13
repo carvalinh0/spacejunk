@@ -149,6 +149,16 @@ pub fn list(path: &Path, _dev: u64, mut found: impl FnMut(Entry)) -> io::Result<
     }
 }
 
+/// Every console since Windows 10 shows 24-bit colors.
+pub fn has_truecolor() -> bool {
+    true
+}
+
+/// The system's setting for apps.
+pub fn prefers_light() -> bool {
+    super::windows_uses_light("reg")
+}
+
 /// Running from an MSIX package (the Microsoft Store build), which Windows
 /// updates by itself.
 pub fn is_packaged() -> bool {
