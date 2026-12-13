@@ -46,6 +46,40 @@ pub fn list(path: &Path, dev: u64, mut found: impl FnMut(Entry)) -> io::Result<u
     Ok(errors)
 }
 
+/// Whether the terminal says it shows 24-bit colors. Some (macOS Terminal,
+/// the Linux console) garble them. Windows Terminal under WSL does not set
+/// `COLORTERM`, only `WT_SESSION`.
+pub fn has_truecolor() -> bool {
+    std::env::var_os("WT_SESSION").is_some()
+        || std::env::var("COLORTERM").is_ok_and(|v| v == "truecolor" || v == "24bit")
+}
+
+/// The system's appearance setting; `defaults` fails when it is the light one.
+#[cfg(target_os = "macos")]
+pub fn prefers_light() -> bool {
+    Command::new("defaults")
+        .args(["read", "-g", "AppleInterfaceStyle"])
+        .output()
+        .is_ok_and(|o| !o.status.success())
+}
+
+/// Under WSL the system is Windows. Elsewhere only GNOME is asked: other
+/// desktops answer "default" even when dark. Unknown means dark.
+#[cfg(not(target_os = "macos"))]
+pub fn prefers_light() -> bool {
+    if std::env::var_os("WSL_DISTRO_NAME").is_some() {
+        return super::windows_uses_light("reg.exe");
+    }
+    let gnome = std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|d| d.contains("GNOME"));
+    gnome
+        && Command::new("gsettings")
+            .args(["get", "org.gnome.desktop.interface", "color-scheme"])
+            .output()
+            .is_ok_and(|o| {
+                o.status.success() && !String::from_utf8_lossy(&o.stdout).contains("dark")
+            })
+}
+
 /// MSIX packages only exist on Windows.
 pub fn is_packaged() -> bool {
     false

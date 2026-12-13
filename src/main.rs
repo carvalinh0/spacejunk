@@ -2,6 +2,7 @@ mod app;
 mod junk;
 mod platform;
 mod scan;
+mod theme;
 mod tree;
 mod ui;
 mod update;
@@ -84,9 +85,15 @@ fn tui(start: Option<PathBuf>) -> ExitCode {
 }
 
 fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
+    let palette = theme::system();
     while !app.quit {
         app.tick();
-        terminal.draw(|f| ui::draw(f, &mut app))?;
+        terminal.draw(|f| {
+            ui::draw(f, &mut app);
+            if let Some(palette) = palette {
+                theme::apply(f.buffer_mut(), palette);
+            }
+        })?;
         let timeout = if app.is_scanning() {
             Duration::from_millis(100)
         } else {

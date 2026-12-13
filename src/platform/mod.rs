@@ -11,14 +11,42 @@ use std::thread;
 #[cfg(unix)]
 mod unix;
 #[cfg(unix)]
-pub use unix::{ELEVATE_HINT, TRASH_NAME, file_manager, is_packaged, list, root, system_folders};
+pub use unix::{
+    ELEVATE_HINT, TRASH_NAME, file_manager, has_truecolor, is_packaged, list, prefers_light, root,
+    system_folders,
+};
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    ELEVATE_HINT, TRASH_NAME, file_manager, is_packaged, list, root, system_folders,
+    ELEVATE_HINT, TRASH_NAME, file_manager, has_truecolor, is_packaged, list, prefers_light, root,
+    system_folders,
 };
+
+/// Windows' "app mode" (light or dark), asked through `reg`, which WSL can run
+/// too.
+#[cfg(any(windows, target_os = "linux"))]
+fn windows_uses_light(reg: &str) -> bool {
+    std::process::Command::new(reg)
+        .args([
+            "query",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+            "/v",
+            "AppsUseLightTheme",
+        ])
+        .stdin(Stdio::null())
+        .output()
+        .is_ok_and(|o| reg_says_light(&String::from_utf8_lossy(&o.stdout)))
+}
+
+#[cfg(any(windows, target_os = "linux", test))]
+fn reg_says_light(output: &str) -> bool {
+    output
+        .split_whitespace()
+        .last()
+        .is_some_and(|value| value == "0x1")
+}
 
 pub struct Root {
     pub is_dir: bool,
@@ -96,6 +124,14 @@ pub fn home_dir() -> Option<OsString> {
 mod tests {
     use super::*;
     use std::path::PathBuf;
+
+    #[test]
+    fn windows_light_setting_is_read_from_reg_output() {
+        let line = |v| format!("    AppsUseLightTheme    REG_DWORD    {v}\r\n");
+        assert!(reg_says_light(&line("0x1")));
+        assert!(!reg_says_light(&line("0x0")));
+        assert!(!reg_says_light(""));
+    }
 
     #[test]
     fn roots_home_and_system_folders_are_protected() {
