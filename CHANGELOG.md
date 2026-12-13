@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0](https://github.com/carvalinh0/spacejunk/compare/v1.3.0...v1.4.0) - 2026-12-13
+
+### Added
+
+- --slim, a mode that uses much less memory
+- own light and dark colors, following the system setting
+
+### Other
+
+- what --slim costs
+- demo GIF, comparison with other tools and --slim
+- smaller tree nodes, about 10% less memory
+
 ## [1.3.0](https://github.com/carvalinh0/spacejunk/compare/v1.2.0...v1.3.0) - 2026-11-30
 
 ### Added
