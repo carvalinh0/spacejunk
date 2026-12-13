@@ -11,8 +11,10 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::atomic::Ordering::Relaxed;
 
+use rayon::prelude::*;
+
 use crate::junk;
-use crate::scan::Node;
+use crate::scan::{self, Node, Progress};
 
 pub const NONE: u32 = u32::MAX;
 
@@ -59,11 +61,10 @@ impl Builder {
         if !node.expanded.load(Relaxed) {
             return;
         }
-        let kids = node.children();
         // Sizes change under our feet during a scan: snapshot them, and break
         // ties by index so equal-sized rows do not swap between frames.
-        let mut order: Vec<(u64, u32)> = kids
-            .iter()
+        let mut order: Vec<(u64, u32)> = node
+            .kids()
             .enumerate()
             .filter(|(_, c)| !c.is_removed())
             .map(|(i, c)| (c.size(), i as u32))
@@ -75,7 +76,7 @@ impl Builder {
                 child: i,
                 depth: row.depth.saturating_add(1),
             };
-            self.push(&kids[i as usize], child);
+            self.push(node.kid(i as usize), child);
         }
     }
 }
@@ -85,7 +86,7 @@ pub fn node<'a>(root: &'a Node, rows: &[Row], i: usize) -> &'a Node {
     if r.parent == NONE {
         root
     } else {
-        &node(root, rows, r.parent as usize).children()[r.child as usize]
+        node(root, rows, r.parent as usize).kid(r.child as usize)
     }
 }
 
@@ -166,7 +167,7 @@ fn top(root: &Node, n: usize, pick: Pick) -> Vec<Listed> {
     let mut heap = BinaryHeap::with_capacity(n + 1);
     walk(root, &mut PathBuf::from(&*root.name), n, pick, &mut heap);
     let mut listed: Vec<Listed> = heap.into_iter().map(|Reverse(l)| l).collect();
-    listed.sort_unstable_by(|a, b| b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path)));
+    listed.sort_unstable_by(largest_first);
     listed
 }
 
@@ -183,25 +184,106 @@ fn walk(
         path.push(&*child.name);
         let size = child.size();
         let (tag, look_inside) = pick(child, dir, path);
-        if let Some(tag) = tag
-            && (heap.len() < n || heap.peek().is_some_and(|Reverse(min)| size > min.size))
-        {
-            if heap.len() == n {
-                heap.pop();
-            }
+        if let Some(tag) = tag {
             let is_dir = child.is_dir;
-            heap.push(Reverse(Listed {
+            offer(heap, n, size, || Listed {
                 size,
                 path: path.clone(),
                 is_dir,
                 tag,
-            }));
+            });
         }
         if child.is_dir && look_inside {
             walk(child, path, n, pick, heap);
         }
         path.pop();
     }
+}
+
+/// `--slim`: reads the files of every open folder that was listed.
+pub fn load_open(node: &Node, path: &Path, progress: &Progress) {
+    if !node.expanded.load(Relaxed) || node.is_pending() {
+        return;
+    }
+    node.load_files(path, progress);
+    for dir in node.children().iter().filter(|c| c.is_dir) {
+        load_open(dir, &path.join(&*dir.name), progress);
+    }
+}
+
+/// `--slim`: the `n` largest files, or those whose name contains `query`, read
+/// from the disk again. `tree_hits` is what the same question found among the
+/// folders and files that were kept. Only `n` per thread are held at a time:
+/// collecting every match first took 340 MiB on 770k files.
+pub fn from_disk(
+    root: &Node,
+    query: &str,
+    n: usize,
+    progress: &Progress,
+    tree_hits: Vec<Listed>,
+) -> Vec<Listed> {
+    let mut dirs = Vec::new();
+    folders_of(root, PathBuf::from(&*root.name), &mut dirs);
+    let query = query.to_lowercase();
+    let found = dirs
+        .par_iter()
+        // Few splits: each one holds its own heap of `n` paths.
+        .with_min_len(1024)
+        .fold(BinaryHeap::new, |mut heap, dir| {
+            for f in scan::read_files(dir, progress) {
+                if query.is_empty() || contains_ignoring_case(&f.name, &query) {
+                    offer(&mut heap, n, f.size(), || Listed {
+                        size: f.size(),
+                        path: dir.join(&*f.name),
+                        is_dir: false,
+                        tag: "",
+                    });
+                }
+            }
+            heap
+        })
+        .reduce(BinaryHeap::new, |mut all, part| {
+            for Reverse(l) in part {
+                offer(&mut all, n, l.size, || l);
+            }
+            all
+        });
+    let mut listed: Vec<Listed> = found.into_iter().map(|Reverse(l)| l).collect();
+    listed.extend(tree_hits);
+    listed.sort_unstable_by(largest_first);
+    listed.truncate(n);
+    listed
+}
+
+/// Adds an entry of `size` to a min-heap of the `n` largest, building it only
+/// if it gets in.
+fn offer(
+    heap: &mut BinaryHeap<Reverse<Listed>>,
+    n: usize,
+    size: u64,
+    make: impl FnOnce() -> Listed,
+) {
+    if heap.len() < n || heap.peek().is_some_and(|Reverse(min)| size > min.size) {
+        if heap.len() == n {
+            heap.pop();
+        }
+        heap.push(Reverse(make()));
+    }
+}
+
+fn folders_of(dir: &Node, path: PathBuf, all: &mut Vec<PathBuf>) {
+    for child in dir
+        .children()
+        .iter()
+        .filter(|c| c.is_dir && !c.is_removed())
+    {
+        folders_of(child, path.join(&*child.name), all);
+    }
+    all.push(path);
+}
+
+fn largest_first(a: &Listed, b: &Listed) -> std::cmp::Ordering {
+    b.size.cmp(&a.size).then_with(|| a.path.cmp(&b.path))
 }
 
 /// The nodes from `root` down to the one at `path`, if it is in the tree.
@@ -212,8 +294,7 @@ pub fn find<'a>(root: &'a Node, path: &Path) -> Option<Vec<&'a Node>> {
         let name = part.as_os_str().to_str()?;
         let parent = chain.last()?;
         let child = parent
-            .children()
-            .iter()
+            .kids()
             .find(|c| &*c.name == name && !c.is_removed())?;
         chain.push(child);
     }

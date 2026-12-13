@@ -80,6 +80,8 @@ pub struct ListView {
     pub query: String,
     /// Largest first.
     pub items: Vec<Listed>,
+    /// `--slim`: the query was typed but not searched yet.
+    pub pending: bool,
     pub nav: ListNav,
     built: Instant,
 }
@@ -106,6 +108,8 @@ pub struct App {
     /// A newer version published on crates.io, once the background check answers.
     pub update: Option<String>,
     pub quit: bool,
+    /// `--slim`: scans keep folders only.
+    pub slim: bool,
     /// Where the current list's lines were drawn, for mouse clicks.
     pub list_area: Rect,
     /// First disk shown, when the disk list scrolls.
@@ -197,7 +201,7 @@ fn expand_tilde(s: &str) -> PathBuf {
 }
 
 impl App {
-    pub fn new(start: Option<PathBuf>) -> Self {
+    pub fn new(start: Option<PathBuf>, slim: bool) -> Self {
         let mut app = App {
             screen: Screen::Disks,
             disks: list_disks(),
@@ -209,6 +213,7 @@ impl App {
             searching: false,
             update: None,
             quit: false,
+            slim,
             list_area: Rect::default(),
             disk_offset: 0,
             pool: Arc::new(build_pool()),
@@ -227,7 +232,7 @@ impl App {
 
     pub fn start_scan(&mut self, path: &Path) {
         self.stop_scan();
-        match TreeView::start(path, self.pool.clone()) {
+        match TreeView::start(path, self.pool.clone(), self.slim) {
             Ok(view) => {
                 self.message = None;
                 self.screen = Screen::Tree(view);
@@ -341,7 +346,10 @@ impl App {
             return;
         };
         match code {
-            KeyCode::Enter => self.searching = false,
+            KeyCode::Enter => {
+                self.searching = false;
+                view.run_slim_search();
+            }
             KeyCode::Esc => {
                 self.searching = false;
                 view.panel = None;
@@ -467,6 +475,7 @@ impl App {
             self.message = refusal;
             return;
         }
+        view.load_parent(&path);
         if let Some(chain) = tree::find(&view.root, &path) {
             let size = chain.last().map_or(0, |n| n.size());
             self.confirm = Some(Removal { path, size });
@@ -489,7 +498,7 @@ impl App {
         }
         view.refresh();
         if let Some(Panel::List(list)) = view.panel.as_deref_mut() {
-            list.rebuild(&view.root);
+            list.rebuild(&view.root, &view.progress);
         }
         self.message = None;
         self.notice = Some(format!(
@@ -544,9 +553,9 @@ impl App {
 
 impl TreeView {
     /// Opens the view at once and fills it from a background scan.
-    fn start(path: &Path, pool: Arc<ThreadPool>) -> io::Result<Self> {
+    fn start(path: &Path, pool: Arc<ThreadPool>, slim: bool) -> io::Result<Self> {
         let root = Arc::new(Node::root(path)?);
-        let progress = Arc::new(Progress::default());
+        let progress = Arc::new(Progress::new(slim));
         let (r, p, scan_path) = (root.clone(), progress.clone(), path.to_path_buf());
         let job = thread::spawn(move || pool.install(|| scan::scan(&scan_path, &r, &p)));
         let mut view = TreeView {
@@ -585,10 +594,12 @@ impl TreeView {
             self.finished = Some(self.started.elapsed());
         }
         self.refresh();
+        // With `--slim` a list reads the disk: only once more, at the end.
+        let slim = self.progress.slim;
         if let Some(Panel::List(list)) = self.panel.as_deref_mut()
-            && (done || list.built.elapsed() >= LIST_REFRESH)
+            && (done || (!slim && list.built.elapsed() >= LIST_REFRESH))
         {
-            list.rebuild(&self.root);
+            list.rebuild(&self.root, &self.progress);
         }
     }
 
@@ -604,7 +615,7 @@ impl TreeView {
             Some(Panel::Errors(_)) => 'e',
             None => ' ',
         };
-        let list = |kind| Panel::List(ListView::new(kind, &self.root));
+        let list = |kind| Panel::List(ListView::new(kind, &self.root, &self.progress));
         self.panel = match key {
             _ if key == open => None,
             'f' => Some(Box::new(list(ListKind::LargestFiles))),
@@ -618,7 +629,7 @@ impl TreeView {
         let open =
             matches!(self.panel.as_deref(), Some(Panel::List(l)) if l.kind == ListKind::Search);
         if !open {
-            let search = ListView::new(ListKind::Search, &self.root);
+            let search = ListView::new(ListKind::Search, &self.root, &self.progress);
             self.panel = Some(Box::new(Panel::List(search)));
         }
     }
@@ -628,9 +639,23 @@ impl TreeView {
             && l.kind == ListKind::Search
         {
             edit(&mut l.query);
-            l.items = tree::search(&self.root, &l.query, LIST_LIMIT);
+            // With `--slim` a search reads the disk, so it waits for Enter.
+            l.items = if self.progress.slim {
+                Vec::new()
+            } else {
+                tree::search(&self.root, &l.query, LIST_LIMIT)
+            };
+            l.pending = self.progress.slim && !l.query.is_empty();
             l.nav.selected = 0;
             l.nav.offset = 0;
+        }
+    }
+
+    fn run_slim_search(&mut self) {
+        if let Some(Panel::List(l)) = self.panel.as_deref_mut()
+            && self.progress.slim
+        {
+            l.rebuild(&self.root, &self.progress);
         }
     }
 
@@ -654,6 +679,16 @@ impl TreeView {
         }
     }
 
+    /// `--slim`: a file in a list may be in a folder never opened.
+    fn load_parent(&self, path: &Path) {
+        if let Some(parent) = path.parent()
+            && let Some(chain) = tree::find(&self.root, parent)
+            && let Some(dir) = chain.last()
+        {
+            dir.load_files(parent, &self.progress);
+        }
+    }
+
     pub fn selected_node(&self) -> &Node {
         tree::node(&self.root, &self.rows, self.selected)
     }
@@ -664,6 +699,9 @@ impl TreeView {
         } else {
             self.selected_node()
         };
+        if self.progress.slim {
+            tree::load_open(&self.root, &self.path, &self.progress);
+        }
         let (rows, found) = tree::build(&self.root, keep);
         self.rows = rows;
         self.selected = found.unwrap_or(self.selected).min(self.rows.len() - 1);
@@ -728,29 +766,36 @@ impl TreeView {
 }
 
 impl ListView {
-    fn new(kind: ListKind, root: &Node) -> Self {
+    fn new(kind: ListKind, root: &Node, progress: &Progress) -> Self {
         ListView {
             kind,
             query: String::new(),
-            items: Self::build(kind, root, ""),
+            items: Self::build(kind, root, "", progress),
+            pending: false,
             nav: ListNav::new(),
             built: Instant::now(),
         }
     }
 
-    fn build(kind: ListKind, root: &Node, query: &str) -> Vec<Listed> {
-        match kind {
+    fn build(kind: ListKind, root: &Node, query: &str, progress: &Progress) -> Vec<Listed> {
+        let kept = match kind {
             ListKind::LargestFiles => tree::largest_files(root, LIST_LIMIT),
-            ListKind::Junk => tree::junk_folders(root, LIST_LIMIT),
+            ListKind::Junk => return tree::junk_folders(root, LIST_LIMIT),
             ListKind::Search => tree::search(root, query, LIST_LIMIT),
+        };
+        let asks_nothing = kind == ListKind::Search && query.is_empty();
+        if !progress.slim || asks_nothing {
+            return kept;
         }
+        tree::from_disk(root, query, LIST_LIMIT, progress, kept)
     }
 
     /// Re-reads the sizes; the selection stays on its entry if still listed.
-    fn rebuild(&mut self, root: &Node) {
+    fn rebuild(&mut self, root: &Node, progress: &Progress) {
         let nav = &mut self.nav;
         let keep = self.items.get(nav.selected).map(|i| i.path.clone());
-        self.items = Self::build(self.kind, root, &self.query);
+        self.items = Self::build(self.kind, root, &self.query, progress);
+        self.pending = false;
         self.built = Instant::now();
         let found = keep.and_then(|k| self.items.iter().position(|i| i.path == k));
         nav.selected = found
@@ -800,6 +845,7 @@ impl App {
             searching: false,
             update: None,
             quit: false,
+            slim: false,
             list_area: Rect::default(),
             disk_offset: 0,
             pool: Arc::new(
@@ -869,7 +915,7 @@ mod tests {
         fs::create_dir_all(dir.join("a")).unwrap();
         fs::write(dir.join("a/a1"), vec![1u8; 256 * 1024]).unwrap();
         fs::write(dir.join("b"), vec![1u8; 4096]).unwrap();
-        let mut v = TreeView::start(&dir, Arc::new(build_pool())).unwrap();
+        let mut v = TreeView::start(&dir, Arc::new(build_pool()), false).unwrap();
         v.job.take().unwrap().join().unwrap();
         fs::remove_dir_all(&dir).unwrap();
         v.refresh();
@@ -1160,9 +1206,9 @@ mod tests {
 
     #[test]
     fn files_selection_follows_its_file_when_the_list_reorders() {
-        let mut files = ListView::new(ListKind::LargestFiles, &files_root(1));
+        let mut files = ListView::new(ListKind::LargestFiles, &files_root(1), &Progress::default());
         files.nav.selected = 1; // small
-        files.rebuild(&files_root(100)); // small is now the largest
+        files.rebuild(&files_root(100), &Progress::default()); // small is now the largest
         assert_eq!(file_names(&files), ["small", "big"]);
         assert_eq!(files.nav.selected, 0);
     }
@@ -1204,5 +1250,61 @@ mod tests {
         v.refresh();
         assert_eq!(selected_name(&v), "b");
         assert_eq!(v.selected, 3);
+    }
+
+    /// A `--slim` view of `code/big` (64 KiB) and `code/small`.
+    fn slim_app(tag: &str) -> (App, PathBuf) {
+        let dir = std::env::temp_dir().join(format!("spacejunk-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("code")).unwrap();
+        fs::write(dir.join("code/big"), vec![1u8; 64 * 1024]).unwrap();
+        fs::write(dir.join("code/small"), vec![1u8; 4096]).unwrap();
+        let mut app = App::for_test(Screen::Disks, Vec::new());
+        app.slim = true;
+        app.start_scan(&dir);
+        while app.is_scanning() {
+            app.tick();
+        }
+        (app, dir)
+    }
+
+    fn press(app: &mut App, code: KeyCode) {
+        app.on_key(KeyEvent::from(code));
+    }
+
+    fn listed(app: &App) -> Vec<String> {
+        let Some(Panel::List(list)) = tree(app).panel.as_deref() else {
+            panic!("no list open");
+        };
+        let names = list.items.iter().map(|i| i.path.file_name().unwrap());
+        names.map(|n| n.to_string_lossy().into_owned()).collect()
+    }
+
+    #[test]
+    fn slim_reads_the_files_when_a_folder_opens_and_for_f() {
+        let (mut app, dir) = slim_app("slim-open");
+        assert_eq!(tree(&app).rows.len(), 2, "root and code/");
+        press(&mut app, KeyCode::Down);
+        press(&mut app, KeyCode::Right);
+        assert_eq!(tree(&app).rows.len(), 4);
+        press(&mut app, KeyCode::Char('f'));
+        assert_eq!(listed(&app), ["big", "small"]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn slim_searches_on_enter_and_can_delete_a_result() {
+        let (mut app, dir) = slim_app("slim-search");
+        app.trash = |_| Ok(());
+        press(&mut app, KeyCode::Char('/'));
+        "big"
+            .chars()
+            .for_each(|c| press(&mut app, KeyCode::Char(c)));
+        assert!(listed(&app).is_empty(), "nothing is read before Enter");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(listed(&app), ["big"]);
+        press(&mut app, KeyCode::Char('d'));
+        assert!(app.confirm.as_ref().is_some_and(|r| r.size >= 64 * 1024));
+        fs::remove_dir_all(&dir).unwrap();
     }
 }

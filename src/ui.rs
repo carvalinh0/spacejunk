@@ -155,7 +155,12 @@ fn footer_for(app: &App, width: u16) -> Line<'static> {
             Span::styled(" Search ", Style::new().reversed()),
             Span::raw(format!(" {}", list.query)),
             Span::styled("█", Style::new().add_modifier(Modifier::SLOW_BLINK)),
-            Span::raw("   Enter browse results · Esc cancel").dim(),
+            Span::raw(if view.progress.slim {
+                "   Enter search · Esc cancel"
+            } else {
+                "   Enter browse results · Esc cancel"
+            })
+            .dim(),
         ]);
     }
     if let Some(removal) = &app.confirm {
@@ -399,6 +404,7 @@ fn draw_list(
             ListKind::LargestFiles => " No files yet.",
             ListKind::Junk => " No junk found: no caches, build folders or temporary files.",
             ListKind::Search if view.query.is_empty() => " Type part of a file or folder name.",
+            ListKind::Search if view.pending => " Press Enter to search the disk.",
             ListKind::Search => " Nothing with that in its name.",
         };
         f.render_widget(Paragraph::new(text).block(block), list);

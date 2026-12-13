@@ -3,17 +3,32 @@
 //! Sizes are the real disk usage (allocated space, like `du`), hard links are
 //! counted once, symlinks are never followed and other filesystems mounted
 //! below the root are skipped. The OS-specific listing lives in `platform`.
+//!
+//! With `--slim` only folders are kept (plus the files the junk rules ask
+//! about): the files of a folder are read again when it is opened.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use rayon::prelude::*;
 
+use crate::junk;
 use crate::platform::{self, Entry};
+
+#[derive(Default)]
+struct Dir {
+    listed: OnceLock<Box<[Node]>>,
+    /// `--slim`: the other files, once read. Boxed twice so that every
+    /// folder pays 8 bytes for it, not 16, when unused.
+    files: OnceLock<Box<Files>>,
+}
+
+struct Files(Box<[Node]>);
 
 pub struct Node {
     pub name: Box<str>,
@@ -27,7 +42,9 @@ pub struct Node {
     /// Set once, when the directory has been listed; never moves afterwards,
     /// so worker threads can keep `&Node`s into it. Boxed, and `None` for a
     /// file, so the millions of files do not each pay for it.
-    children: Option<Box<OnceLock<Box<[Node]>>>>,
+    children: Option<Box<Dir>>,
+    /// `--slim`: holds files that are not among the children.
+    unloaded: AtomicBool,
     /// Moved to the trash by the user. Children cannot be taken out of the
     /// slice (see above), so a removed node stays and is skipped.
     removed: AtomicBool,
@@ -42,6 +59,7 @@ impl Node {
             size: AtomicU64::new(size),
             children: is_dir.then(Box::default),
             removed: AtomicBool::new(false),
+            unloaded: AtomicBool::new(false),
         }
     }
 
@@ -57,21 +75,52 @@ impl Node {
         self.size.load(Relaxed)
     }
 
-    /// Children in listing order (unsorted); empty until listed.
+    /// Children kept by the scan, in listing order (unsorted); empty until
+    /// listed. With `--slim`, without most files: see `kids`.
     pub fn children(&self) -> &[Node] {
-        self.children
-            .as_ref()
-            .and_then(|c| c.get())
-            .map_or(&[], |c| c)
+        let listed = self.children.as_ref().and_then(|d| d.listed.get());
+        listed.map_or(&[], |c| c)
+    }
+
+    fn files(&self) -> &[Node] {
+        let files = self.children.as_ref().and_then(|d| d.files.get());
+        files.map_or(&[], |f| &f.0)
+    }
+
+    /// Everything known to be inside: the children and the loaded files.
+    pub fn kids(&self) -> impl Iterator<Item = &Node> {
+        self.children().iter().chain(self.files())
+    }
+
+    /// The entry at `i` in `kids`, whose positions never change.
+    pub fn kid(&self, i: usize) -> &Node {
+        let children = self.children();
+        children
+            .get(i)
+            .unwrap_or_else(|| &self.files()[i - children.len()])
+    }
+
+    /// `--slim`: reads the files left out by the scan of this folder, at
+    /// `path`. Their sizes are already part of the folder's. Once.
+    pub fn load_files(&self, path: &Path, progress: &Progress) {
+        if !self.unloaded.load(Relaxed) {
+            return;
+        }
+        let Some(dir) = &self.children else { return };
+        dir.files
+            .get_or_init(|| Box::new(Files(read_files(path, progress).into())));
+        self.unloaded.store(false, Relaxed);
     }
 
     /// A directory the scanner has not listed yet.
     pub fn is_pending(&self) -> bool {
-        self.children.as_ref().is_some_and(|c| c.get().is_none())
+        self.children
+            .as_ref()
+            .is_some_and(|d| d.listed.get().is_none())
     }
 
     pub fn can_expand(&self) -> bool {
-        self.is_pending() || self.children().iter().any(|c| !c.is_removed())
+        self.is_pending() || self.unloaded.load(Relaxed) || self.kids().any(|c| !c.is_removed())
     }
 
     pub fn is_removed(&self) -> bool {
@@ -105,6 +154,7 @@ impl Node {
             .children
             .as_ref()
             .unwrap()
+            .listed
             .set(children.into_boxed_slice());
         dir
     }
@@ -120,6 +170,12 @@ pub struct Progress {
     /// Folders that could not be listed, with the reason: the first
     /// `MAX_FAILED` only (`errors` keeps counting).
     pub failed: Mutex<Vec<(PathBuf, String)>>,
+    /// `--slim`: keep folders only.
+    pub slim: bool,
+    /// `--slim`: hard links counted elsewhere, so that reading a folder again
+    /// does not charge them twice. Hashes of their paths: package managers
+    /// make tens of thousands, and the paths themselves took 14 MiB.
+    skipped: RwLock<HashSet<u64>>,
 }
 
 /// Enough to show what is wrong; a whole drive without permission would
@@ -127,6 +183,13 @@ pub struct Progress {
 const MAX_FAILED: usize = 1000;
 
 impl Progress {
+    pub fn new(slim: bool) -> Self {
+        Progress {
+            slim,
+            ..Progress::default()
+        }
+    }
+
     fn fail(&self, path: &Path, e: &io::Error) {
         let mut failed = self.failed.lock().unwrap();
         if failed.len() < MAX_FAILED {
@@ -185,6 +248,31 @@ fn os_to_box(name: &OsString) -> Box<str> {
     }
 }
 
+/// The files of `path` that a `--slim` scan did not keep, as it counted them.
+/// A folder that can no longer be read has none.
+pub fn read_files(path: &Path, progress: &Progress) -> Vec<Node> {
+    let mut files = Vec::new();
+    // Shared: a search reads many folders at once.
+    let skipped = progress.skipped.read().unwrap();
+    // Folders are ignored here, so the filesystem to stay on does not matter.
+    let _ = platform::list(path, 0, |e| {
+        let name = os_to_box(&e.name);
+        if e.is_dir || junk::is_marker(&name) {
+            return;
+        }
+        let linked = e.link.is_some() && skipped.contains(&path_hash(&path.join(&e.name)));
+        let size = if linked { 0 } else { e.size };
+        files.push(Node::new(name, false, size));
+    });
+    files
+}
+
+fn path_hash(path: &Path) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    path.hash(&mut hasher);
+    hasher.finish()
+}
+
 /// Fills `root` (made by [`Node::root`] for `path`). Must run inside a rayon pool.
 pub fn scan(path: &Path, root: &Node, progress: &Progress) {
     if !root.is_dir {
@@ -208,10 +296,14 @@ pub fn scan(path: &Path, root: &Node, progress: &Progress) {
     scan_dir(path, root, &[], &ctx);
 }
 
+/// The entries kept, the subfolders, and the size of the files left out.
+type Listing = (Vec<Node>, Vec<(usize, PathBuf)>, Option<u64>);
+
 /// Lists `path`: returns its entries as nodes, plus the index and path of
 /// each subdirectory to descend into.
-fn list_dir(path: &Path, ctx: &Ctx) -> (Vec<Node>, Vec<(usize, PathBuf)>) {
+fn list_dir(path: &Path, ctx: &Ctx) -> Listing {
     let (mut nodes, mut subdirs, mut tally) = (Vec::new(), Vec::new(), Tally::default());
+    let (mut left_out, mut left_bytes) = (false, 0);
     let listed = platform::list(path, ctx.dev, |e| {
         let name = os_to_box(&e.name);
         if e.is_dir {
@@ -220,7 +312,20 @@ fn list_dir(path: &Path, ctx: &Ctx) -> (Vec<Node>, Vec<(usize, PathBuf)>) {
             nodes.push(Node::new(name, true, e.size));
         } else {
             tally.files += 1;
-            nodes.push(Node::new(name, false, ctx.charge(&e)));
+            let size = ctx.charge(&e);
+            if !ctx.progress.slim || junk::is_marker(&name) {
+                nodes.push(Node::new(name, false, size));
+                return;
+            }
+            if e.link.is_some() && size == 0 {
+                ctx.progress
+                    .skipped
+                    .write()
+                    .unwrap()
+                    .insert(path_hash(&path.join(&e.name)));
+            }
+            left_out = true;
+            left_bytes += size;
         }
     });
     // Entry-level errors (an entry gone between listing and lstat) are
@@ -230,22 +335,23 @@ fn list_dir(path: &Path, ctx: &Ctx) -> (Vec<Node>, Vec<(usize, PathBuf)>) {
         1
     });
     ctx.flush(&tally);
-    (nodes, subdirs)
+    (nodes, subdirs, left_out.then_some(left_bytes))
 }
 
 fn scan_dir(path: &Path, node: &Node, ancestors: &[&Node], ctx: &Ctx) {
     if ctx.progress.cancel.load(Relaxed) {
         return;
     }
-    let (nodes, subdirs) = list_dir(path, ctx);
-    let added: u64 = nodes.iter().map(Node::size).sum();
+    let (nodes, subdirs, left_out) = list_dir(path, ctx);
+    node.unloaded.store(left_out.is_some(), Relaxed);
+    let added: u64 = left_out.unwrap_or(0) + nodes.iter().map(Node::size).sum::<u64>();
     for n in ancestors.iter().copied().chain([node]) {
         n.size.fetch_add(added, Relaxed);
     }
     let Some(slot) = &node.children else {
         return;
     };
-    let children = slot.get_or_init(|| nodes.into_boxed_slice());
+    let children = slot.listed.get_or_init(|| nodes.into_boxed_slice());
     if subdirs.is_empty() {
         return;
     }
@@ -427,5 +533,59 @@ mod tests {
             assert!(!link.is_dir);
             assert_eq!(link.size(), usage(&root.join("inner/loop")));
         }
+    }
+
+    fn scanned(dir: &Path, slim: bool) -> (Node, Progress) {
+        let root = Node::root(dir).unwrap();
+        let progress = Progress::new(slim);
+        scan(dir, &root, &progress);
+        (root, progress)
+    }
+
+    fn names<'a>(nodes: impl Iterator<Item = &'a Node>) -> Vec<&'a str> {
+        let mut names: Vec<&str> = nodes.map(|n| &*n.name).collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn slim_keeps_folders_and_junk_markers_until_a_folder_is_loaded() {
+        let tmp = TempDir::new("slim");
+        fs::create_dir(tmp.0.join("a")).unwrap();
+        fs::write(tmp.0.join("a/big"), vec![1u8; 64 * 1024]).unwrap();
+        fs::write(tmp.0.join("a/package.json"), "{}").unwrap();
+
+        let (full, _) = scanned(&tmp.0, false);
+        let (slim, progress) = scanned(&tmp.0, true);
+        assert_eq!(slim.size(), full.size());
+        assert_eq!(progress.files.load(Relaxed), 2, "every file is counted");
+
+        let a = &slim.children()[0];
+        assert_eq!(names(a.kids()), ["package.json"]);
+        assert!(a.can_expand());
+        a.load_files(&tmp.0.join("a"), &progress);
+        assert_eq!(names(a.kids()), ["big", "package.json"]);
+        assert_eq!(
+            a.kids().map(Node::size).sum::<u64>(),
+            a.size() - dir_size(&tmp.0.join("a"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn slim_charges_a_hard_link_once_also_when_loading() {
+        let tmp = TempDir::new("slim-links");
+        fs::write(tmp.0.join("one"), vec![1u8; 64 * 1024]).unwrap();
+        fs::hard_link(tmp.0.join("one"), tmp.0.join("two")).unwrap();
+        let (root, progress) = scanned(&tmp.0, true);
+        root.load_files(&tmp.0, &progress);
+        let sizes: Vec<u64> = root.kids().map(Node::size).collect();
+        assert_eq!(sizes.iter().filter(|&&s| s == 0).count(), 1);
+        assert_eq!(sizes.iter().sum::<u64>(), root.size() - dir_size(&tmp.0));
+    }
+
+    /// What the folder itself takes, without its contents.
+    fn dir_size(path: &Path) -> u64 {
+        platform::root(path).unwrap().size
     }
 }
