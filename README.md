@@ -103,6 +103,17 @@ with these differences:
 - the search and the largest files list (`f`) go through the disk again, which takes longer on slow
   disks, and while a scan is running the list is only refreshed when it ends.
 
+What you give up for the smaller footprint (770k files: 33 MiB instead of 91 MiB while browsing):
+
+- the saving shrinks when the disk is read again: searching and then opening the largest files list
+  peaked at 84 MiB;
+- the files of a folder you opened stay in memory until you rescan, even after you close it;
+- what you see in an opened folder is read at that moment, so a file changed since the scan may not
+  add up to the folder's total;
+- in a folder whose name is not valid UTF-8, the files are not shown.
+
+These figures were measured on Linux (WSL2); memory use on Windows and macOS was not measured.
+
 It also works with `--scan`. Without `--slim` nothing changes.
 
 `--json` prints sizes in bytes:
