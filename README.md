@@ -5,7 +5,7 @@
 Find out what is eating your disk. A Rust TUI that scans a disk and shows a tree of folders
 from **heaviest to lightest**, updated **live** while the scan runs.
 
-<p align="center"><img src="assets/demo.gif" alt="spacejunk scanning C:\Windows: the tree re-sorts while sizes grow, then the largest files list" width="860"></p>
+<p align="center"><img src="assets/demo.gif" alt="spacejunk scanning a whole Linux disk (833k files) in 0.3 s, then opening folders in the tree" width="860"></p>
 
 ## Install
 
