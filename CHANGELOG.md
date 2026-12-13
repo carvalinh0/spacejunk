@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.1](https://github.com/carvalinh0/spacejunk/compare/v1.4.0...v1.4.1) - 2026-12-13
+
+### Other
+
+- record the demo GIF on a native Linux disk
+
 ## [1.4.0](https://github.com/carvalinh0/spacejunk/compare/v1.3.0...v1.4.0) - 2026-12-13
 
 ### Added
