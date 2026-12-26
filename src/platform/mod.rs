@@ -12,17 +12,37 @@ use std::thread;
 mod unix;
 #[cfg(unix)]
 pub use unix::{
-    ELEVATE_HINT, TRASH_NAME, file_manager, has_truecolor, is_packaged, list, prefers_light, root,
-    system_folders,
+    ELEVATE_HINT, TRASH_NAME, file_manager, has_truecolor, holds_mount, is_packaged, list,
+    prefers_light, root, system_folders,
 };
 
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
 pub use windows::{
-    ELEVATE_HINT, TRASH_NAME, file_manager, has_truecolor, is_packaged, list, prefers_light, root,
-    system_folders,
+    ELEVATE_HINT, TRASH_NAME, file_manager, has_truecolor, holds_mount, is_packaged, list,
+    prefers_light, root, system_folders,
 };
+
+/// `/proc/mounts` escapes space, tab, newline and backslash as `\ooo` octal.
+pub fn unescape_mount(s: &str) -> String {
+    let b = s.as_bytes();
+    let mut out = Vec::with_capacity(b.len());
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..=i + 3].iter().all(|c| (b'0'..=b'7').contains(c))
+        {
+            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
+            i += 4;
+        } else {
+            out.push(b[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
 
 /// Windows' "app mode" (light or dark), asked through `reg`, which WSL can run
 /// too.
@@ -87,8 +107,43 @@ pub fn trash(path: &Path) -> io::Result<()> {
     ::trash::delete(path).map_err(|e| io::Error::other(e.to_string()))
 }
 
-/// Never moved to the trash, whatever the user's rights: a drive or
-/// filesystem root, the home folder itself, and the system's own folders.
+/// Deletes `path` for good. Links are removed, never followed; a folder with
+/// another filesystem mounted inside is refused, as the scan does not show it.
+pub fn delete(path: &Path) -> io::Result<()> {
+    let kind = std::fs::symlink_metadata(path)?.file_type();
+    if kind.is_dir() {
+        if holds_mount(path)? {
+            return Err(io::Error::other("another filesystem is mounted inside"));
+        }
+        return std::fs::remove_dir_all(path);
+    }
+    // On Windows a link to a folder is removed as a folder.
+    std::fs::remove_file(path).or_else(|e| std::fs::remove_dir(path).map_err(|_| e))
+}
+
+/// How many entries `path` holds, itself included; links are not followed.
+/// 0 once it is gone.
+pub fn count(path: &Path) -> u64 {
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_dir() {
+        return 1;
+    }
+    1 + std::fs::read_dir(path).map_or(0, |entries| {
+        entries
+            .flatten()
+            .map(|e| match e.file_type() {
+                Ok(kind) if kind.is_dir() => count(&e.path()),
+                _ => 1,
+            })
+            .sum()
+    })
+}
+
+/// Never deleted or moved to the trash, whatever the user's rights: a drive or
+/// filesystem root, the home folder and what holds it, and the system's own
+/// folders.
 pub fn is_protected(path: &Path) -> bool {
     let Ok(path) = std::path::absolute(path) else {
         return true;
@@ -100,8 +155,14 @@ pub fn is_protected(path: &Path) -> bool {
     };
     path.is_empty()
         || !path.contains(['/', '\\'])
-        || home_dir().is_some_and(|h| path == key(Path::new(&h)))
+        || home_dir().is_some_and(|h| holds(&path, &key(Path::new(&h))))
         || system_folders().iter().any(|f| inside(f))
+}
+
+/// Whether `folder` is `path` or one of the folders above it.
+fn holds(folder: &str, path: &str) -> bool {
+    path.strip_prefix(folder)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(std::path::MAIN_SEPARATOR))
 }
 
 /// For comparing paths: no trailing separator; Windows ignores case.
@@ -126,6 +187,14 @@ mod tests {
     use std::path::PathBuf;
 
     #[test]
+    fn unescapes_octal_in_mount_names() {
+        assert_eq!(unescape_mount(r"C:\134"), r"C:\");
+        assert_eq!(unescape_mount(r"a\040b"), "a b");
+        assert_eq!(unescape_mount(r"plain\x"), r"plain\x");
+        assert_eq!(unescape_mount(r"end\04"), r"end\04");
+    }
+
+    #[test]
     fn windows_light_setting_is_read_from_reg_output() {
         let line = |v| format!("    AppsUseLightTheme    REG_DWORD    {v}\r\n");
         assert!(reg_says_light(&line("0x1")));
@@ -134,9 +203,32 @@ mod tests {
     }
 
     #[test]
+    fn delete_removes_files_and_folders_but_never_follows_links() {
+        let dir = std::env::temp_dir().join(format!("spacejunk-delete-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("gone/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("kept")).unwrap();
+        std::fs::write(dir.join("gone/sub/a"), "a").unwrap();
+        std::fs::write(dir.join("kept/b"), "b").unwrap();
+        std::fs::write(dir.join("file"), "f").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.join("kept"), dir.join("gone/link")).unwrap();
+        delete(&dir.join("gone")).unwrap();
+        delete(&dir.join("file")).unwrap();
+        assert!(!dir.join("gone").exists() && !dir.join("file").exists());
+        assert!(dir.join("kept/b").exists(), "the link's target stays");
+        assert!(delete(&dir.join("gone")).is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn roots_home_and_system_folders_are_protected() {
         let home = PathBuf::from(home_dir().unwrap());
         assert!(is_protected(&home));
+        assert!(
+            is_protected(home.parent().unwrap()),
+            "holds the home folder"
+        );
         assert!(!is_protected(&home.join("Downloads")));
         let temp = std::env::temp_dir().join("spacejunk-x");
         assert!(!is_protected(&temp));

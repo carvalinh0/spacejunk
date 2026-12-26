@@ -46,6 +46,37 @@ pub fn list(path: &Path, dev: u64, mut found: impl FnMut(Entry)) -> io::Result<u
     Ok(errors)
 }
 
+/// Whether another filesystem is mounted at or below the folder `path`: a
+/// permanent delete must not reach into it.
+pub fn holds_mount(path: &Path) -> io::Result<bool> {
+    let path = fs::canonicalize(path)?;
+    // Only the table names a bind mount of the same filesystem. Linux only:
+    // elsewhere the file is missing and the device check is what is left.
+    let table = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    Ok(mounted_below(&table, &path) || crosses_device(&path, fs::symlink_metadata(&path)?.dev())?)
+}
+
+fn mounted_below(table: &str, path: &Path) -> bool {
+    table
+        .lines()
+        .filter_map(|line| line.split(' ').nth(1))
+        .any(|mount| Path::new(&super::unescape_mount(mount)).starts_with(path))
+}
+
+fn crosses_device(path: &Path, dev: u64) -> io::Result<bool> {
+    for entry in fs::read_dir(path)? {
+        let entry = entry?;
+        // The listing already says what is a folder: only those need an lstat,
+        // one per file made deleting 30% slower than `rm -rf`.
+        if entry.file_type()?.is_dir()
+            && (entry.metadata()?.dev() != dev || crosses_device(&entry.path(), dev)?)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Whether the terminal says it shows 24-bit colors. Some (macOS Terminal,
 /// the Linux console) garble them. Windows Terminal under WSL does not set
 /// `COLORTERM`, only `WT_SESSION`.
@@ -188,5 +219,19 @@ mod tests {
             ["/a/b"]
         );
         assert!(xdg_open(Path::new("/a"), true, false).is_err());
+    }
+}
+
+#[cfg(test)]
+mod mount_tests {
+    use super::*;
+
+    #[test]
+    fn mounts_at_or_below_a_folder_are_found() {
+        let table = "/dev/a / ext4 rw 0 0\n/dev/b /data/my\\040disk ext4 rw 0 0\n";
+        assert!(mounted_below(table, Path::new("/data")));
+        assert!(mounted_below(table, Path::new("/data/my disk")));
+        assert!(!mounted_below(table, Path::new("/data/my")));
+        assert!(!mounted_below(table, Path::new("/home")));
     }
 }

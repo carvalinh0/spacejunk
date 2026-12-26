@@ -159,6 +159,13 @@ pub fn prefers_light() -> bool {
     super::windows_uses_light("reg")
 }
 
+/// Volumes mounted in a folder are reparse points, which `remove_dir_all`
+/// removes without going into them.
+#[expect(clippy::unnecessary_wraps, reason = "the Unix one can fail")]
+pub fn holds_mount(_path: &Path) -> io::Result<bool> {
+    Ok(false)
+}
+
 /// Running from an MSIX package (the Microsoft Store build), which Windows
 /// updates by itself.
 pub fn is_packaged() -> bool {
