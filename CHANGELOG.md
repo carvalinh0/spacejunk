@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.5.0](https://github.com/carvalinh0/spacejunk/compare/v1.4.0...v1.5.0) - 2026-12-26
+
+### Added
+
+- permanent delete, marking several entries and a duplicate finder
+
+### Fixed
+
+- refuse a permanent delete when the mount table cannot be checked
+
+### Other
+
+- record the demo GIF on a native Linux disk
+
 ## [1.4.0](https://github.com/carvalinh0/spacejunk/compare/v1.3.0...v1.4.0) - 2026-12-13
 
 ### Added
