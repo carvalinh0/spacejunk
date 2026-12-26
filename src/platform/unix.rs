@@ -1,7 +1,9 @@
 //! Linux and macOS: `read_dir` plus an lstat per entry.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -51,16 +53,21 @@ pub fn list(path: &Path, dev: u64, mut found: impl FnMut(Entry)) -> io::Result<u
 pub fn holds_mount(path: &Path) -> io::Result<bool> {
     let path = fs::canonicalize(path)?;
     // Only the table names a bind mount of the same filesystem. Linux only:
-    // elsewhere the file is missing and the device check is what is left.
-    let table = fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+    // elsewhere the file is missing and the device check is what is left. Any
+    // other failure refuses the delete, as a mount cannot be ruled out.
+    let table = match fs::read("/proc/self/mounts") {
+        Err(e) if e.kind() == io::ErrorKind::NotFound && !cfg!(target_os = "linux") => Vec::new(),
+        table => table?,
+    };
     Ok(mounted_below(&table, &path) || crosses_device(&path, fs::symlink_metadata(&path)?.dev())?)
 }
 
-fn mounted_below(table: &str, path: &Path) -> bool {
+/// Bytes throughout: a mount point need not be UTF-8.
+fn mounted_below(table: &[u8], path: &Path) -> bool {
     table
-        .lines()
-        .filter_map(|line| line.split(' ').nth(1))
-        .any(|mount| Path::new(&super::unescape_mount(mount)).starts_with(path))
+        .split(|&c| c == b'\n')
+        .filter_map(|line| line.split(|&c| c == b' ').nth(1))
+        .any(|mount| Path::new(OsStr::from_bytes(&super::unescape_bytes(mount))).starts_with(path))
 }
 
 fn crosses_device(path: &Path, dev: u64) -> io::Result<bool> {
@@ -228,10 +235,14 @@ mod mount_tests {
 
     #[test]
     fn mounts_at_or_below_a_folder_are_found() {
-        let table = "/dev/a / ext4 rw 0 0\n/dev/b /data/my\\040disk ext4 rw 0 0\n";
+        // One name that is not UTF-8 must not hide the others.
+        let table = b"/dev/a / ext4 rw 0 0\n/dev/c /mnt/\xff ext4 rw 0 0\n\
+            /dev/b /data/my\\040disk ext4 rw 0 0\n";
         assert!(mounted_below(table, Path::new("/data")));
         assert!(mounted_below(table, Path::new("/data/my disk")));
         assert!(!mounted_below(table, Path::new("/data/my")));
         assert!(!mounted_below(table, Path::new("/home")));
+        let odd = Path::new(OsStr::from_bytes(b"/mnt/\xff"));
+        assert!(mounted_below(table, odd));
     }
 }

@@ -26,7 +26,10 @@ pub use windows::{
 
 /// `/proc/mounts` escapes space, tab, newline and backslash as `\ooo` octal.
 pub fn unescape_mount(s: &str) -> String {
-    let b = s.as_bytes();
+    String::from_utf8_lossy(&unescape_bytes(s.as_bytes())).into_owned()
+}
+
+fn unescape_bytes(b: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
@@ -41,7 +44,7 @@ pub fn unescape_mount(s: &str) -> String {
             i += 1;
         }
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
 }
 
 /// Windows' "app mode" (light or dark), asked through `reg`, which WSL can run
