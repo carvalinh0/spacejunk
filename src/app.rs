@@ -1,6 +1,6 @@
 //! Application state and key handling.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +16,9 @@ use ratatui::layout::{Position, Rect};
 use rayon::ThreadPool;
 use sysinfo::Disks;
 
+use crate::dupes::{self, Compare, Set};
 use crate::platform;
+use crate::remove::{Remover, Removing};
 use crate::scan::{self, Node, Progress};
 use crate::tree::{self, Listed, NONE, Row};
 use crate::update;
@@ -40,6 +42,14 @@ pub struct TreeView {
     pub progress: Arc<Progress>,
     /// A flat list shown instead of the tree while open (`f`, `e`).
     pub panel: Option<Box<Panel>>,
+    /// Entries marked with `x`, what `d` and `D` then act on.
+    pub marks: BTreeSet<PathBuf>,
+    /// The duplicates found (`u`), kept until a rescan.
+    pub dupes: Option<Vec<Set>>,
+    /// The deletion in progress.
+    pub removing: Option<Removing>,
+    /// The comparison in progress.
+    pub comparing: Option<(Arc<Compare>, JoinHandle<Vec<Set>>)>,
     started: Instant,
     finished: Option<Duration>,
     job: Option<JoinHandle<()>>,
@@ -72,6 +82,8 @@ pub enum ListKind {
     Junk,
     /// Names containing `ListView::query` (`/`).
     Search,
+    /// Files with the same content (`u`).
+    Duplicates,
 }
 
 pub struct ListView {
@@ -88,7 +100,7 @@ pub struct ListView {
 
 pub enum Screen {
     Disks,
-    Tree(TreeView),
+    Tree(Box<TreeView>),
 }
 
 pub struct App {
@@ -101,7 +113,7 @@ pub struct App {
     pub message: Option<String>,
     /// What just worked (a move to the trash), until the next key.
     pub notice: Option<String>,
-    /// Waiting for `y` to move this to the trash.
+    /// Waiting for `y` to remove these.
     pub confirm: Option<Removal>,
     /// Typing a search (`/`): keys edit `ListView::query`.
     pub searching: bool,
@@ -117,12 +129,29 @@ pub struct App {
     pool: Arc<ThreadPool>,
     update_rx: Receiver<String>,
     /// `platform::trash`; tests put a fake here that only records the path.
-    trash: fn(&Path) -> io::Result<()>,
+    trash: Remover,
+    /// `platform::delete`, faked by tests the same way.
+    delete: Remover,
 }
 
 pub struct Removal {
-    pub path: PathBuf,
+    /// None is inside another one.
+    pub paths: Vec<PathBuf>,
     pub size: u64,
+    /// `D`: deleted for good instead of moved to the trash.
+    pub permanent: bool,
+    /// Sets of duplicates of which no copy would be left.
+    pub whole_sets: usize,
+}
+
+impl Removal {
+    /// The path, or how many there are.
+    pub fn what(&self) -> String {
+        match self.paths.as_slice() {
+            [path] => path.display().to_string(),
+            paths => format!("{} marked items", paths.len()),
+        }
+    }
 }
 
 pub fn build_pool() -> ThreadPool {
@@ -148,7 +177,7 @@ pub fn list_disks() -> Vec<DiskEntry> {
         .filter(|d| d.total_space() > 0)
         .map(|d| DiskEntry {
             mount: d.mount_point().to_path_buf(),
-            device: unescape_mount(&d.name().to_string_lossy()),
+            device: platform::unescape_mount(&d.name().to_string_lossy()),
             fs: d.file_system().to_string_lossy().into_owned(),
             total: d.total_space(),
             used: d.total_space().saturating_sub(d.available_space()),
@@ -170,26 +199,6 @@ const HIDDEN_FS: [&str; 6] = [
     "overlay", "squashfs", "tmpfs", "devtmpfs", "ramfs", "efivarfs",
 ];
 
-/// `/proc/mounts` escapes space, tab, newline and backslash as `\ooo` octal.
-fn unescape_mount(s: &str) -> String {
-    let b = s.as_bytes();
-    let mut out = Vec::with_capacity(b.len());
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'\\'
-            && i + 3 < b.len()
-            && b[i + 1..=i + 3].iter().all(|c| (b'0'..=b'7').contains(c))
-        {
-            out.push((b[i + 1] - b'0') * 64 + (b[i + 2] - b'0') * 8 + (b[i + 3] - b'0'));
-            i += 4;
-        } else {
-            out.push(b[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// The shell would expand `~`; a path typed in the TUI does not go through one.
 fn expand_tilde(s: &str) -> PathBuf {
     match (s.strip_prefix('~'), platform::home_dir()) {
@@ -197,6 +206,20 @@ fn expand_tilde(s: &str) -> PathBuf {
             PathBuf::from(format!("{}{rest}", home.to_string_lossy()))
         }
         _ => PathBuf::from(s),
+    }
+}
+
+fn removed_notice(permanent: bool, gone: &[&Path], size: u64) -> String {
+    let what = match gone {
+        [path] => path.display().to_string(),
+        gone => format!("{} items", gone.len()),
+    };
+    let size = crate::ui::human(size);
+    if permanent {
+        format!("Permanently deleted {what} ({size})")
+    } else {
+        let trash = platform::TRASH_NAME;
+        format!("Moved {what} ({size}) to the {trash}: empty it to free the space")
     }
 }
 
@@ -218,7 +241,8 @@ impl App {
             disk_offset: 0,
             pool: Arc::new(build_pool()),
             update_rx: update::spawn_check(),
-            trash: platform::trash,
+            trash: Arc::new(platform::trash),
+            delete: Arc::new(platform::delete),
         };
         if let Some(path) = start {
             app.start_scan(&path);
@@ -226,8 +250,12 @@ impl App {
         app
     }
 
-    pub fn is_scanning(&self) -> bool {
-        matches!(&self.screen, Screen::Tree(v) if v.is_scanning())
+    /// Something in the background is changing what is on screen.
+    pub fn is_busy(&self) -> bool {
+        let Screen::Tree(v) = &self.screen else {
+            return false;
+        };
+        v.is_scanning() || v.comparing.is_some() || v.removing.is_some()
     }
 
     pub fn start_scan(&mut self, path: &Path) {
@@ -235,7 +263,7 @@ impl App {
         match TreeView::start(path, self.pool.clone(), self.slim) {
             Ok(view) => {
                 self.message = None;
-                self.screen = Screen::Tree(view);
+                self.screen = Screen::Tree(Box::new(view));
             }
             Err(e) => self.message = Some(format!("{}: {e}", path.display())),
         }
@@ -244,6 +272,9 @@ impl App {
     fn stop_scan(&self) {
         if let Screen::Tree(view) = &self.screen {
             view.progress.cancel.store(true, Relaxed);
+            if let Some((state, _)) = &view.comparing {
+                state.cancel.store(true, Relaxed);
+            }
         }
     }
 
@@ -251,6 +282,7 @@ impl App {
         if let Screen::Tree(view) = &mut self.screen {
             view.tick();
         }
+        self.finish_removal();
         if let Ok(version) = self.update_rx.try_recv() {
             self.update = Some(version);
         }
@@ -265,7 +297,7 @@ impl App {
         self.notice = None;
         if let Some(removal) = self.confirm.take() {
             if key.code == KeyCode::Char('y') {
-                self.remove(&removal);
+                self.remove(removal);
             }
             return;
         }
@@ -279,7 +311,7 @@ impl App {
         }
         match self.screen {
             Screen::Disks => self.on_key_disks(key.code),
-            Screen::Tree(_) => self.on_key_tree(key.code),
+            Screen::Tree(_) => self.on_key_view(key.code),
         }
     }
 
@@ -294,14 +326,27 @@ impl App {
         match m.kind {
             MouseEventKind::ScrollDown => (0..3).for_each(|_| self.on_key(key(KeyCode::Down))),
             MouseEventKind::ScrollUp => (0..3).for_each(|_| self.on_key(key(KeyCode::Up))),
-            MouseEventKind::Down(MouseButton::Left) => {
-                if self.point_at(m.column, m.row) == Some(true) {
-                    self.on_key(key(KeyCode::Enter));
-                }
-            }
+            MouseEventKind::Down(MouseButton::Left) => self.click(m.column, m.row),
             MouseEventKind::Moved => {
                 self.point_at(m.column, m.row);
             }
+            _ => {}
+        }
+    }
+
+    /// On a checkbox, marks the line; elsewhere, a click on the selected
+    /// line opens it.
+    fn click(&mut self, x: u16, y: u16) {
+        let Some(already) = self.point_at(x, y) else {
+            return;
+        };
+        let on_checkbox = x < self.list_area.x + crate::ui::CHECKBOX_WIDTH;
+        match &mut self.screen {
+            Screen::Tree(view) if on_checkbox && view.has_checkboxes() => {
+                self.notice = None;
+                view.toggle_mark();
+            }
+            _ if already => self.on_key(KeyCode::Enter.into()),
             _ => {}
         }
     }
@@ -407,10 +452,6 @@ impl App {
                 view.start_search();
                 self.searching = true;
             }
-            KeyCode::Char('d') => {
-                let path = tree::path_of(&view.root, &view.rows, view.selected);
-                self.ask_removal(path);
-            }
             code => view.on_key(code),
         }
     }
@@ -435,11 +476,6 @@ impl App {
                     self.reveal(&path, false);
                 }
             }
-            KeyCode::Char('d') if matches!(view.panel.as_deref(), Some(Panel::List(_))) => {
-                if let Some(path) = view.panel_selection() {
-                    self.ask_removal(path);
-                }
-            }
             code => view.panel_key(code),
         }
     }
@@ -451,62 +487,110 @@ impl App {
         }
     }
 
-    /// `d`: asks before moving `path` to the trash, or says why it will not.
-    fn ask_removal(&mut self, path: PathBuf) {
-        let Screen::Tree(view) = &self.screen else {
-            return;
-        };
-        let refusal = if view.is_scanning() {
-            Some("wait for the scan to finish before deleting".to_owned())
-        } else if path == view.path {
-            Some(format!(
-                "{}: the scanned folder itself, go up a level to delete it",
-                path.display()
-            ))
-        } else if platform::is_protected(&path) {
-            Some(format!(
-                "{}: a system folder, spacejunk does not delete it",
-                path.display()
-            ))
-        } else {
-            None
-        };
-        if refusal.is_some() {
-            self.message = refusal;
-            return;
-        }
-        view.load_parent(&path);
-        if let Some(chain) = tree::find(&view.root, &path) {
-            let size = chain.last().map_or(0, |n| n.size());
-            self.confirm = Some(Removal { path, size });
+    fn on_key_view(&mut self, code: KeyCode) {
+        if matches!(&self.screen, Screen::Tree(v) if v.held_by_removal(code)) {
+            self.message = Some("wait for the deletion to finish (Ctrl-C stops it)".to_owned());
+        } else if !self.on_key_files(code) {
+            self.on_key_tree(code);
         }
     }
 
-    fn remove(&mut self, removal: &Removal) {
-        let path = &removal.path;
-        if let Err(e) = (self.trash)(path) {
-            self.message = Some(format!("cannot delete {}: {e}", path.display()));
-            return;
+    /// Marking, deleting and `u` work the same in the tree and in the lists.
+    fn on_key_files(&mut self, code: KeyCode) -> bool {
+        let Screen::Tree(view) = &mut self.screen else {
+            return false;
+        };
+        if !view.has_checkboxes() {
+            return false;
         }
+        match code {
+            KeyCode::Char('x') => {
+                view.toggle_mark();
+                view.on_key_any(KeyCode::Down);
+            }
+            KeyCode::Char('X') => view.marks.clear(),
+            KeyCode::Char('u') => self.show_duplicates(),
+            KeyCode::Char(key @ ('d' | 'D')) => self.ask_removal(key == 'D'),
+            _ => return false,
+        }
+        true
+    }
+
+    fn show_duplicates(&mut self) {
         let Screen::Tree(view) = &mut self.screen else {
             return;
         };
-        if let Some(chain) = tree::find(&view.root, path)
-            && let Some((node, ancestors)) = chain.split_last()
-        {
-            node.remove(ancestors);
+        if view.is_scanning() {
+            self.message = Some("wait for the scan to finish before comparing files".to_owned());
+            return;
         }
-        view.refresh();
-        if let Some(Panel::List(list)) = view.panel.as_deref_mut() {
-            list.rebuild(&view.root, &view.progress);
+        if view.removing.is_some() && view.dupes.is_none() {
+            self.message = Some("wait for the deletion to finish".to_owned());
+            return;
         }
-        self.message = None;
-        self.notice = Some(format!(
-            "Moved {} ({}) to the {}: empty it to free the space",
-            path.display(),
-            crate::ui::human(removal.size),
-            platform::TRASH_NAME
-        ));
+        view.toggle_duplicates(self.pool.clone());
+    }
+
+    /// `d` / `D`: asks before removing the marked entries, or the selected one,
+    /// or says why it will not.
+    fn ask_removal(&mut self, permanent: bool) {
+        let Screen::Tree(view) = &self.screen else {
+            return;
+        };
+        if let Some(busy) = view.busy_with() {
+            self.message = Some(format!("wait for the {busy} to finish before deleting"));
+            return;
+        }
+        let paths = view.targets();
+        if let Some(refusal) = paths.iter().find_map(|p| view.refusal(p)) {
+            self.message = Some(refusal);
+            return;
+        }
+        for path in &paths {
+            view.load_parent(path);
+        }
+        let size = paths.iter().filter_map(|p| view.size_of(p)).sum();
+        if !paths.is_empty() {
+            let whole_sets = view.whole_sets(&paths);
+            self.confirm = Some(Removal {
+                paths,
+                size,
+                permanent,
+                whole_sets,
+            });
+        }
+    }
+
+    fn remove(&mut self, removal: Removal) {
+        let act = if removal.permanent {
+            self.delete.clone()
+        } else {
+            self.trash.clone()
+        };
+        if let Screen::Tree(view) = &mut self.screen {
+            view.removing = Some(Removing::start(removal.paths, removal.permanent, act));
+        }
+    }
+
+    /// Takes what a finished deletion removed off the screen, and says so.
+    fn finish_removal(&mut self) {
+        let Screen::Tree(view) = &mut self.screen else {
+            return;
+        };
+        let Some(job) = view.removing.take_if(|job| job.is_finished()) else {
+            return;
+        };
+        let permanent = job.permanent;
+        let outcome = job.join();
+        let gone: Vec<&Path> = outcome.gone.iter().map(PathBuf::as_path).collect();
+        let freed = gone.iter().filter_map(|p| view.size_of(p)).sum();
+        view.forget(&gone);
+        // A permanent delete that failed may have removed part of a folder.
+        let hint = if permanent { " (r rescans)" } else { "" };
+        self.message = outcome.failed.map(|e| format!("{e}{hint}  "));
+        if !gone.is_empty() {
+            self.notice = Some(removed_notice(permanent, &gone, freed));
+        }
     }
 
     fn reveal(&mut self, path: &Path, is_dir: bool) {
@@ -567,6 +651,10 @@ impl TreeView {
             page: 10,
             progress,
             panel: None,
+            marks: BTreeSet::new(),
+            dupes: None,
+            removing: None,
+            comparing: None,
             started: Instant::now(),
             finished: None,
             job: Some(job),
@@ -583,8 +671,13 @@ impl TreeView {
         self.finished.unwrap_or_else(|| self.started.elapsed())
     }
 
-    /// While scanning, re-sorts the rows so the view tracks the growing sizes.
     fn tick(&mut self) {
+        self.tick_scan();
+        self.tick_compare();
+    }
+
+    /// While scanning, re-sorts the rows so the view tracks the growing sizes.
+    fn tick_scan(&mut self) {
         let Some(job) = &self.job else {
             return;
         };
@@ -611,6 +704,7 @@ impl TreeView {
                 ListKind::LargestFiles => 'f',
                 ListKind::Junk => 'c',
                 ListKind::Search => '/',
+                ListKind::Duplicates => 'u',
             },
             Some(Panel::Errors(_)) => 'e',
             None => ' ',
@@ -686,6 +780,161 @@ impl TreeView {
             && let Some(dir) = chain.last()
         {
             dir.load_files(parent, &self.progress);
+        }
+    }
+
+    /// What has to end before anything else can be removed.
+    fn busy_with(&self) -> Option<&'static str> {
+        if self.is_scanning() {
+            Some("scan")
+        } else if self.comparing.is_some() {
+            Some("comparison")
+        } else {
+            self.removing.as_ref().map(|_| "deletion")
+        }
+    }
+
+    /// Leaving the tree would lose the deletion's result, and quitting would
+    /// cut it in half.
+    fn held_by_removal(&self, code: KeyCode) -> bool {
+        self.removing.is_some()
+            && match code {
+                KeyCode::Char('q' | 'r') => true,
+                KeyCode::Char('b') | KeyCode::Esc => self.panel.is_none(),
+                _ => false,
+            }
+    }
+
+    /// Every list but the unreadable folders holds things to remove.
+    fn has_checkboxes(&self) -> bool {
+        !matches!(self.panel.as_deref(), Some(Panel::Errors(_)))
+    }
+
+    fn selection(&self) -> Option<PathBuf> {
+        match self.panel {
+            None => Some(tree::path_of(&self.root, &self.rows, self.selected)),
+            Some(_) => self.panel_selection(),
+        }
+    }
+
+    fn on_key_any(&mut self, code: KeyCode) {
+        match self.panel {
+            None => self.on_key(code),
+            Some(_) => self.panel_key(code),
+        }
+    }
+
+    /// The scanned folder itself cannot be marked.
+    fn toggle_mark(&mut self) {
+        let Some(path) = self.selection() else {
+            return;
+        };
+        if path != self.path && !self.marks.remove(&path) {
+            self.load_parent(&path);
+            self.marks.insert(path);
+        }
+    }
+
+    /// What `d` acts on. A marked entry inside a marked folder goes with it.
+    pub fn targets(&self) -> Vec<PathBuf> {
+        if self.marks.is_empty() {
+            return self.selection().into_iter().collect();
+        }
+        let mut targets: Vec<PathBuf> = Vec::new();
+        // Paths sort by component: what is inside a folder comes right after.
+        for path in &self.marks {
+            if !targets.last().is_some_and(|t| path.starts_with(t)) {
+                targets.push(path.clone());
+            }
+        }
+        targets
+    }
+
+    fn refusal(&self, path: &Path) -> Option<String> {
+        let why = if path == self.path {
+            "the scanned folder itself, go up a level to delete it"
+        } else if platform::is_protected(path) {
+            "a system folder, spacejunk does not delete it"
+        } else {
+            return None;
+        };
+        Some(format!("{}: {why}", path.display()))
+    }
+
+    pub fn size_of(&self, path: &Path) -> Option<u64> {
+        tree::find(&self.root, path).and_then(|chain| chain.last().map(|n| n.size()))
+    }
+
+    fn whole_sets(&self, targets: &[PathBuf]) -> usize {
+        let goes = |p: &PathBuf| targets.iter().any(|t| p.starts_with(t));
+        let sets = self.dupes.iter().flatten();
+        sets.filter(|s| s.paths.iter().all(goes)).count()
+    }
+
+    /// Takes what was removed out of the tree, the marks and the lists.
+    fn forget(&mut self, gone: &[&Path]) {
+        for path in gone {
+            if let Some(chain) = tree::find(&self.root, path)
+                && let Some((node, ancestors)) = chain.split_last()
+            {
+                node.remove(ancestors);
+            }
+        }
+        let left = |p: &PathBuf| !gone.iter().any(|g| p.starts_with(g));
+        self.marks.retain(left);
+        if let Some(sets) = &mut self.dupes {
+            for set in sets.iter_mut() {
+                set.paths.retain(left);
+            }
+            sets.retain(|s| s.paths.len() > 1);
+        }
+        self.refresh();
+        match self.panel.as_deref_mut() {
+            Some(Panel::List(l)) if l.kind == ListKind::Duplicates => self.show_sets(),
+            Some(Panel::List(l)) => l.rebuild(&self.root, &self.progress),
+            _ => {}
+        }
+    }
+
+    /// `u`: opens the duplicates, comparing the files the first time.
+    fn toggle_duplicates(&mut self, pool: Arc<ThreadPool>) {
+        if matches!(self.panel.as_deref(), Some(Panel::List(l)) if l.kind == ListKind::Duplicates) {
+            self.panel = None;
+            return;
+        }
+        if self.dupes.is_none() && self.comparing.is_none() {
+            let state = Arc::new(Compare::default());
+            let (root, path) = (self.root.clone(), self.path.clone());
+            let (progress, shared) = (self.progress.clone(), state.clone());
+            let job = thread::spawn(move || {
+                pool.install(|| dupes::find(&root, &path, &progress, &shared, dupes::MIN_SIZE))
+            });
+            self.comparing = Some((state, job));
+        }
+        let list = ListView::new(ListKind::Duplicates, &self.root, &self.progress);
+        self.panel = Some(Box::new(Panel::List(list)));
+        self.show_sets();
+    }
+
+    fn tick_compare(&mut self) {
+        if self
+            .comparing
+            .as_ref()
+            .is_some_and(|(_, job)| job.is_finished())
+            && let Some((_, job)) = self.comparing.take()
+        {
+            self.dupes = Some(job.join().unwrap_or_default());
+            self.show_sets();
+        }
+    }
+
+    fn show_sets(&mut self) {
+        if let Some(Panel::List(l)) = self.panel.as_deref_mut()
+            && l.kind == ListKind::Duplicates
+        {
+            let sets = self.dupes.as_deref().unwrap_or_default();
+            l.items = dupes::listed(sets, LIST_LIMIT);
+            l.nav.selected = l.nav.selected.min(l.items.len().saturating_sub(1));
         }
     }
 
@@ -782,6 +1031,8 @@ impl ListView {
             ListKind::LargestFiles => tree::largest_files(root, LIST_LIMIT),
             ListKind::Junk => return tree::junk_folders(root, LIST_LIMIT),
             ListKind::Search => tree::search(root, query, LIST_LIMIT),
+            // Comparing takes a while: `TreeView` fills the list when done.
+            ListKind::Duplicates => return Vec::new(),
         };
         let asks_nothing = kind == ListKind::Search && query.is_empty();
         if !progress.slim || asks_nothing {
@@ -855,7 +1106,8 @@ impl App {
                     .unwrap(),
             ),
             update_rx: std::sync::mpsc::channel().1,
-            trash: platform::trash,
+            trash: Arc::new(platform::trash),
+            delete: Arc::new(platform::delete),
         }
     }
 }
@@ -877,6 +1129,10 @@ impl TreeView {
             page: 10,
             progress: Arc::new(progress),
             panel: None,
+            marks: BTreeSet::new(),
+            dupes: None,
+            removing: None,
+            comparing: None,
             started: Instant::now(),
             finished: Some(Duration::from_secs_f64(secs)),
             job: None,
@@ -890,14 +1146,7 @@ impl TreeView {
 mod tests {
     use super::*;
     use std::fs;
-
-    #[test]
-    fn unescapes_octal_in_mount_names() {
-        assert_eq!(unescape_mount(r"C:\134"), r"C:\");
-        assert_eq!(unescape_mount(r"a\040b"), "a b");
-        assert_eq!(unescape_mount(r"plain\x"), r"plain\x");
-        assert_eq!(unescape_mount(r"end\04"), r"end\04");
-    }
+    use std::sync::Mutex;
 
     #[test]
     fn tilde_expands_to_home_only_as_a_prefix() {
@@ -944,7 +1193,7 @@ mod tests {
     #[test]
     fn f_lists_the_largest_files_and_esc_goes_back_to_the_tree() {
         let view = TreeView::finished(files_root(1), 2, 2, 0.1);
-        let mut app = App::for_test(Screen::Tree(view), Vec::new());
+        let mut app = App::for_test(Screen::Tree(Box::new(view)), Vec::new());
         app.on_key(KeyCode::Char('f').into());
         app.on_key(KeyCode::Down.into());
         let Screen::Tree(view) = &app.screen else {
@@ -970,7 +1219,7 @@ mod tests {
             .lock()
             .unwrap()
             .push(("/r/locked".into(), "Permission denied".into()));
-        let mut app = App::for_test(Screen::Tree(view), Vec::new());
+        let mut app = App::for_test(Screen::Tree(Box::new(view)), Vec::new());
         let panel = |app: &App| match &app.screen {
             Screen::Tree(v) => match v.panel.as_deref() {
                 None => "tree",
@@ -1003,7 +1252,7 @@ mod tests {
     #[test]
     fn click_selects_a_line_and_a_second_click_opens_it() {
         let view = TreeView::finished(files_root(1), 2, 2, 0.1); // /r, a/, small
-        let mut app = App::for_test(Screen::Tree(view), Vec::new());
+        let mut app = App::for_test(Screen::Tree(Box::new(view)), Vec::new());
         app.list_area = Rect::new(1, 3, 78, 6);
         let click = MouseEventKind::Down(MouseButton::Left);
         app.on_mouse(mouse(click, 4));
@@ -1025,7 +1274,7 @@ mod tests {
     #[test]
     fn the_selection_follows_the_pointer_and_a_click_then_opens() {
         let view = TreeView::finished(files_root(1), 2, 2, 0.1); // /r, a/, small
-        let mut app = App::for_test(Screen::Tree(view), Vec::new());
+        let mut app = App::for_test(Screen::Tree(Box::new(view)), Vec::new());
         app.list_area = Rect::new(1, 3, 78, 6);
         app.on_mouse(mouse(MouseEventKind::Moved, 5));
         assert_eq!(selected_name(tree(&app)), "small");
@@ -1041,7 +1290,7 @@ mod tests {
     #[test]
     fn wheel_moves_the_selection_three_lines() {
         let view = TreeView::finished(files_root(1), 2, 2, 0.1);
-        let mut app = App::for_test(Screen::Tree(view), Vec::new());
+        let mut app = App::for_test(Screen::Tree(Box::new(view)), Vec::new());
         app.on_key(KeyCode::Char('f').into());
         app.on_mouse(mouse(MouseEventKind::ScrollDown, 0));
         let Screen::Tree(view) = &app.screen else {
@@ -1055,16 +1304,33 @@ mod tests {
 
     fn trash_app() -> App {
         let view = TreeView::finished(files_root(1), 2, 2, 0.1); // /r, a/, small
-        let mut app = App::for_test(Screen::Tree(view), Vec::new());
-        app.trash = |path| {
-            TRASHED.with(|t| t.borrow_mut().push(path.to_path_buf()));
-            Ok(())
-        };
+        let mut app = App::for_test(Screen::Tree(Box::new(view)), Vec::new());
+        app.trash = recorder(TRASHED.with(Arc::clone));
+        app.delete = recorder(DELETED.with(Arc::clone));
         app
     }
 
+    type Log = Arc<Mutex<Vec<PathBuf>>>;
+
+    // Per test thread; the deleting thread gets a handle.
     thread_local! {
-        static TRASHED: std::cell::RefCell<Vec<PathBuf>> = const { std::cell::RefCell::new(Vec::new()) };
+        static TRASHED: Log = Log::default();
+        static DELETED: Log = Log::default();
+    }
+
+    fn recorder(log: Log) -> Remover {
+        Arc::new(move |path| {
+            log.lock().unwrap().push(path.to_path_buf());
+            Ok(())
+        })
+    }
+
+    /// Waits for the background work, as the event loop would.
+    fn settle(app: &mut App) {
+        while app.is_busy() {
+            thread::sleep(Duration::from_millis(1));
+            app.tick();
+        }
     }
 
     fn tree(app: &App) -> &TreeView {
@@ -1080,18 +1346,165 @@ mod tests {
         app.on_key(KeyCode::Down.into()); // a/
         app.on_key(KeyCode::Char('d').into());
         let a = PathBuf::from("/r").join("a");
-        assert_eq!(app.confirm.as_ref().map(|c| &c.path), Some(&a));
+        assert_eq!(
+            app.confirm.as_ref().map(|c| c.paths.clone()),
+            Some(vec![a.clone()])
+        );
         app.on_key(KeyCode::Char('n').into());
         assert!(app.confirm.is_none(), "any other key cancels");
-        assert!(TRASHED.with(|t| t.borrow().is_empty()));
+        assert!(TRASHED.with(|t| t.lock().unwrap().is_empty()));
 
         app.on_key(KeyCode::Char('d').into());
         app.on_key(KeyCode::Char('y').into());
-        assert_eq!(TRASHED.with(|t| t.borrow().clone()), [a]);
+        settle(&mut app);
+        assert_eq!(TRASHED.with(|t| t.lock().unwrap().clone()), [a]);
         let view = tree(&app);
         assert_eq!(view.root.size(), 1, "a's 50 bytes left the total");
         assert_eq!(view.rows.len(), 2, "/r and small");
         assert!(app.notice.as_deref().unwrap().contains("(50 B)"));
+    }
+
+    #[test]
+    fn shift_d_deletes_for_good_and_not_through_the_trash() {
+        let mut app = trash_app();
+        app.on_key(KeyCode::Down.into()); // a/
+        app.on_key(KeyCode::Char('D').into());
+        app.on_key(KeyCode::Char('n').into());
+        assert!(DELETED.with(|t| t.lock().unwrap().is_empty()), "n cancels");
+        app.on_key(KeyCode::Char('D').into());
+        app.on_key(KeyCode::Char('y').into());
+        settle(&mut app);
+        let a = PathBuf::from("/r").join("a");
+        assert_eq!(DELETED.with(|t| t.lock().unwrap().clone()), [a]);
+        assert!(TRASHED.with(|t| t.lock().unwrap().is_empty()));
+        assert_eq!(tree(&app).root.size(), 1);
+        assert!(app.notice.as_deref().unwrap().starts_with("Permanently"));
+    }
+
+    #[test]
+    fn x_marks_entries_and_d_removes_all_of_them_once() {
+        let mut app = trash_app(); // /r, a/, small
+        type_keys(&mut app, "x"); // the scanned folder cannot be marked
+        assert!(tree(&app).marks.is_empty());
+        app.on_key(KeyCode::Up.into());
+        app.on_key(KeyCode::Down.into());
+        app.on_key(KeyCode::Right.into()); // /r, a/, big, small
+        type_keys(&mut app, "xxx"); // moves down: a, big, small
+        assert_eq!(tree(&app).marks.len(), 3);
+        type_keys(&mut app, "d");
+        let confirm = app.confirm.as_ref().unwrap();
+        assert_eq!(confirm.size, 51, "big is counted with a/");
+        assert_eq!(confirm.what(), "2 marked items");
+        type_keys(&mut app, "y");
+        settle(&mut app);
+        let r = PathBuf::from("/r");
+        assert_eq!(
+            TRASHED.with(|t| t.lock().unwrap().clone()),
+            [r.join("a"), r.join("small")]
+        );
+        assert!(tree(&app).marks.is_empty());
+        assert_eq!(tree(&app).root.size(), 0);
+    }
+
+    #[test]
+    fn marks_toggle_in_a_list_and_capital_x_clears_them() {
+        let mut app = trash_app();
+        type_keys(&mut app, "fxx");
+        assert_eq!(tree(&app).marks.len(), 2);
+        app.on_key(KeyCode::Up.into());
+        app.on_key(KeyCode::Up.into());
+        type_keys(&mut app, "x");
+        assert_eq!(tree(&app).marks.len(), 1);
+        type_keys(&mut app, "X");
+        assert!(tree(&app).marks.is_empty());
+    }
+
+    #[test]
+    fn a_click_on_the_checkbox_marks_without_opening() {
+        let view = TreeView::finished(files_root(1), 2, 2, 0.1); // /r, a/, small
+        let mut app = App::for_test(Screen::Tree(Box::new(view)), Vec::new());
+        app.list_area = Rect::new(1, 3, 78, 6);
+        let mut click = mouse(MouseEventKind::Down(MouseButton::Left), 4);
+        click.column = 2;
+        app.on_mouse(click);
+        assert_eq!(tree(&app).marks.len(), 1);
+        app.on_mouse(click);
+        assert!(tree(&app).marks.is_empty());
+        assert_eq!(tree(&app).rows.len(), 3, "a/ was not opened");
+    }
+
+    #[test]
+    fn a_failed_removal_stays_in_the_tree_and_marked() {
+        let mut app = trash_app();
+        app.trash = Arc::new(|path| {
+            if path.ends_with("small") {
+                return Err(io::Error::other("busy"));
+            }
+            Ok(())
+        });
+        app.on_key(KeyCode::Down.into());
+        type_keys(&mut app, "xxdy"); // a/ and small
+        settle(&mut app);
+        assert_eq!(tree(&app).root.size(), 1);
+        assert_eq!(tree(&app).marks.len(), 1);
+        assert!(app.message.as_deref().unwrap().contains("busy"));
+    }
+
+    #[test]
+    fn a_running_deletion_holds_quit_rescan_leaving_and_another_delete() {
+        let mut app = trash_app();
+        let (release, wait) = std::sync::mpsc::channel::<()>();
+        let wait = Mutex::new(wait);
+        app.delete = Arc::new(move |_| {
+            let _ = wait.lock().unwrap().recv();
+            Ok(())
+        });
+        app.on_key(KeyCode::Down.into()); // a/
+        type_keys(&mut app, "Dy");
+        assert!(app.is_busy());
+        for key in ['q', 'r', 'b'] {
+            app.on_key(KeyCode::Char(key).into());
+            assert!(!app.quit && tree(&app).removing.is_some(), "{key}");
+            assert!(app.message.as_deref().unwrap().contains("wait"), "{key}");
+        }
+        app.on_key(KeyCode::Down.into()); // moving around still works
+        type_keys(&mut app, "d");
+        assert!(app.confirm.is_none());
+        release.send(()).unwrap();
+        settle(&mut app);
+        assert_eq!(tree(&app).root.size(), 1);
+        assert!(app.notice.as_deref().unwrap().starts_with("Permanently"));
+    }
+
+    #[test]
+    fn u_lists_duplicates_and_warns_when_no_copy_would_be_left() {
+        let dir = std::env::temp_dir().join(format!("spacejunk-u-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        for name in ["one", "two"] {
+            fs::write(dir.join(name), vec![7u8; 2 * 1024 * 1024]).unwrap();
+        }
+        let mut app = App::for_test(Screen::Disks, Vec::new());
+        app.trash = Arc::new(|_| Ok(()));
+        app.start_scan(&dir);
+        while app.is_busy() {
+            app.tick();
+        }
+        type_keys(&mut app, "u");
+        while app.is_busy() {
+            app.tick();
+        }
+        assert_eq!(listed(&app), ["one", "two"]);
+        type_keys(&mut app, "xxd");
+        assert_eq!(app.confirm.as_ref().unwrap().whole_sets, 1);
+        type_keys(&mut app, "n");
+        type_keys(&mut app, "X");
+        type_keys(&mut app, "d");
+        assert_eq!(app.confirm.as_ref().unwrap().whole_sets, 0);
+        type_keys(&mut app, "y");
+        settle(&mut app);
+        assert!(listed(&app).is_empty(), "a single copy is no duplicate");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -1108,8 +1521,9 @@ mod tests {
         app.on_key(KeyCode::Char('f').into());
         app.on_key(KeyCode::Char('d').into());
         app.on_key(KeyCode::Char('y').into());
+        settle(&mut app);
         let big = PathBuf::from("/r").join("a").join("big");
-        assert_eq!(TRASHED.with(|t| t.borrow().clone()), [big]);
+        assert_eq!(TRASHED.with(|t| t.lock().unwrap().clone()), [big]);
         let Some(Panel::List(files)) = tree(&app).panel.as_deref() else {
             panic!("files view closed")
         };
@@ -1124,7 +1538,7 @@ mod tests {
             vec![Node::fake_dir("usr", vec![Node::fake_file("x", 9)])],
         );
         let view = TreeView::finished(root, 1, 2, 0.1);
-        let mut app = App::for_test(Screen::Tree(view), Vec::new());
+        let mut app = App::for_test(Screen::Tree(Box::new(view)), Vec::new());
         app.on_key(KeyCode::Down.into());
         app.on_key(KeyCode::Char('d').into());
         assert!(app.confirm.is_none());
@@ -1141,10 +1555,10 @@ mod tests {
             )],
         );
         let mut app = App::for_test(
-            Screen::Tree(TreeView::finished(root, 1, 3, 0.1)),
+            Screen::Tree(Box::new(TreeView::finished(root, 1, 3, 0.1))),
             Vec::new(),
         );
-        app.trash = |_| Ok(());
+        app.trash = Arc::new(|_| Ok(()));
         app.on_key(KeyCode::Char('c').into());
         let Some(Panel::List(junk)) = tree(&app).panel.as_deref() else {
             panic!("junk list not open")
@@ -1153,6 +1567,7 @@ mod tests {
         assert_eq!(file_names(junk), ["__pycache__"]);
         app.on_key(KeyCode::Char('d').into());
         app.on_key(KeyCode::Char('y').into());
+        settle(&mut app);
         assert_eq!(tree(&app).root.size(), 0);
         app.on_key(KeyCode::Char('c').into());
         assert!(tree(&app).panel.is_none(), "c again closes it");
@@ -1262,7 +1677,7 @@ mod tests {
         let mut app = App::for_test(Screen::Disks, Vec::new());
         app.slim = true;
         app.start_scan(&dir);
-        while app.is_scanning() {
+        while app.is_busy() {
             app.tick();
         }
         (app, dir)
@@ -1295,7 +1710,7 @@ mod tests {
     #[test]
     fn slim_searches_on_enter_and_can_delete_a_result() {
         let (mut app, dir) = slim_app("slim-search");
-        app.trash = |_| Ok(());
+        app.trash = Arc::new(|_| Ok(()));
         press(&mut app, KeyCode::Char('/'));
         "big"
             .chars()

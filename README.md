@@ -142,11 +142,15 @@ when it starts (Windows, macOS, GNOME; dark when unknown). Others show their own
 | `←` / `h` | close folder (or jump to the parent) |
 | `Enter` / `Space` | open/close |
 | `o` | show the selected folder or file in the file manager (Explorer, Finder, or the desktop's default on Linux) |
-| `/` | search: files and folders whose name contains what you type (any case), largest first, updated as you type (with `--slim`, on `Enter`). `Enter` browses the results (`o`, `d` work there), `/` edits the search, `Esc` cancels |
+| `/` | search: files and folders whose name contains what you type (any case), largest first, updated as you type (with `--slim`, on `Enter`). `Enter` browses the results (`o`, `x`, `d`, `D` work there), `/` edits the search, `Esc` cancels |
 | `f` | largest files: the 1000 biggest files of the scan in one list (`o` shows one, `f`/`Esc` back to the tree) |
-| `c` | junk: caches, build folders and temporary files that programs rebuild when needed, largest first (`d` moves one to the trash, `c`/`Esc` back to the tree). Junk folders are also marked in the tree |
+| `c` | junk: caches, build folders and temporary files that programs rebuild when needed, largest first (`x`, `d`, `D` work there, `c`/`Esc` back to the tree). Junk folders are also marked in the tree |
 | `e` | folders that could not be read, with the reason (`o` shows one, `e`/`Esc` back to the tree) |
-| `d` | move the selected folder or file to the Recycle Bin / Trash, after you confirm with `y` (also in the `f` list) |
+| `u` | duplicates: files of 1 MiB or more with the same content, the sets that free the most space first (up to 1000 files listed). Files are compared byte by byte, after the scan has finished; `u`/`Esc` back to the tree |
+| `x` | mark or unmark the line (`[x]`) and move down; also by clicking the `[ ]` |
+| `X` | unmark everything |
+| `d` | move the marked entries, or the selected one if none is marked, to the Recycle Bin / Trash, after you confirm with `y` |
+| `D` (`Shift`+`d`) | the same, but **delete permanently**: no trash, no undo |
 | `PgUp` `PgDn` `g` `G` | scroll / top / bottom |
 | `r` | rescan |
 | `Esc` | back to the disk list (cancels a running scan) |
@@ -157,11 +161,21 @@ under the pointer (like `Enter`). In terminals that do not report pointer moves,
 selects and the second opens. To select text in the terminal while spacejunk runs, hold
 `Shift` while dragging (`Option` in macOS Terminal and iTerm2).
 
-spacejunk **only reads**, except when you press `d` and confirm with `y`: then it moves that one
-folder or file to the Recycle Bin (Windows) or the Trash (macOS, Linux), from where you can restore
-it. Nothing is ever deleted for good, and the space is only freed when you empty the trash. `d`
-works once the scan has finished, and refuses the scanned folder itself, your home folder, drive
-roots and the system's folders (`C:\Windows`, `Program Files`, `/usr`, `/etc`...).
+spacejunk **only reads**, except when you press `d` or `D` and confirm with `y`:
+
+- `d` moves to the Recycle Bin (Windows) or the Trash (macOS, Linux), from where you can restore.
+  The space is only freed when you empty the trash.
+- `D` deletes for good and frees the space at once. It does not follow links, and refuses a folder
+  with another filesystem mounted inside, which the scan does not show.
+
+Both run in the background, with a progress bar in the bottom line. Until they finish you can move
+around, but not rescan, leave the tree or quit with `q`; `Ctrl-C` quits at once and leaves the
+deletion half done.
+
+Both work once the scan has finished, and refuse the scanned folder itself, your home folder and the
+folders that hold it, drive roots and the system's folders (`C:\Windows`, `Program Files`, `/usr`,
+`/etc`...). Marks are dropped on a rescan. The confirmation warns when it would remove every copy of
+a set of duplicates.
 
 ## What counts as junk
 
@@ -245,7 +259,7 @@ they were not found there, not that the tool cannot do it. Speed is under [Perfo
 | Interactive interface | yes | yes | yes, also in a browser | yes (`dua i`) | — (prints a tree) |
 | Largest files list | yes | — | `-t N`, without the interface | — | `-F` |
 | Native Windows | yes | — (links third-party builds) | yes | yes | yes |
-| Delete from the interface | to the trash only | yes | permanent or trash | permanent or trash | — |
+| Delete from the interface | permanent or trash | yes | permanent or trash | permanent or trash | — |
 | JSON output | yes | yes, and import | yes, and import | — | yes |
 | Junk / cache finder | yes | — | in the browser interface | yes (`dua clean`) | — |
 
@@ -262,6 +276,19 @@ cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
 
 CI runs fmt, clippy, and the tests on Linux, macOS and Windows.
+
+### Benchmarks
+
+One Docker image compares this checkout with the latest release, ncdu, gdu, dua, dust, diskus and
+du on generated files, and prints the tables:
+
+```sh
+docker build -f bench/Dockerfile -t spacejunk-bench .
+docker run --rm --tmpfs /tmp:size=4g spacejunk-bench            # --files N, --runs N
+```
+
+The files are generated in memory (`tmpfs`), so the figures are for comparing versions and tools
+with each other, not with the tables under [Performance](#performance).
 
 ### Releases
 

@@ -1,6 +1,8 @@
 mod app;
+mod dupes;
 mod junk;
 mod platform;
+mod remove;
 mod scan;
 mod theme;
 mod tree;
@@ -99,7 +101,7 @@ fn run(terminal: &mut DefaultTerminal, mut app: App) -> io::Result<()> {
                 theme::apply(f.buffer_mut(), palette);
             }
         })?;
-        let timeout = if app.is_scanning() {
+        let timeout = if app.is_busy() {
             Duration::from_millis(100)
         } else {
             Duration::from_secs(1)

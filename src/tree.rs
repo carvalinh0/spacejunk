@@ -5,6 +5,7 @@
 //! the scanner is still filling. Rebuilding is cheap: only expanded nodes
 //! are visited.
 
+use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::BinaryHeap;
 use std::path::{Path, PathBuf};
@@ -107,8 +108,9 @@ pub struct Listed {
     pub size: u64,
     pub path: PathBuf,
     pub is_dir: bool,
-    /// What it is, for junk ("npm packages"); empty otherwise.
-    pub tag: &'static str,
+    /// What it is, for junk ("npm packages"), or its set of duplicates; empty
+    /// otherwise.
+    pub tag: Cow<'static, str>,
 }
 
 /// The `n` largest files below `root`, largest first.
@@ -190,7 +192,7 @@ fn walk(
                 size,
                 path: path.clone(),
                 is_dir,
-                tag,
+                tag: tag.into(),
             });
         }
         if child.is_dir && look_inside {
@@ -236,7 +238,7 @@ pub fn from_disk(
                         size: f.size(),
                         path: dir.join(&*f.name),
                         is_dir: false,
-                        tag: "",
+                        tag: "".into(),
                     });
                 }
             }
@@ -403,7 +405,7 @@ mod tests {
             ],
         );
         let junk = junk_folders(&root, 10);
-        let found: Vec<(u64, &str)> = junk.iter().map(|j| (j.size, j.tag)).collect();
+        let found: Vec<(u64, &str)> = junk.iter().map(|j| (j.size, &*j.tag)).collect();
         assert_eq!(found, [(61, "cache (CACHEDIR.TAG)"), (40, "npm packages")]);
         assert_eq!(
             junk[1].path,

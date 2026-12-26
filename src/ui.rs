@@ -8,15 +8,18 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Table, TableState};
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use crate::app::{App, ListKind, ListNav, ListView, Panel, Screen, TreeView};
+use crate::app::{App, ListKind, ListNav, ListView, Panel, Removal, Screen, TreeView};
 use crate::junk;
 use crate::platform;
 use crate::scan::Node;
 use crate::tree::{self, NONE};
 use crate::update;
 
+/// The `[x]` at the start of each line, where a click marks it.
+pub const CHECKBOX_WIDTH: u16 = 3;
 const SPINNER: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 const DIR_STYLE: Style = Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD);
 /// Background only: reversing the colors (the old style) swapped the bar's
@@ -138,6 +141,40 @@ fn update_notice(latest: &str) -> Span<'static> {
     ))
 }
 
+fn progress_line(permanent: bool, (done, total): (u64, u64)) -> Line<'static> {
+    let (verb, unit) = if permanent {
+        ("Deleting", "entries")
+    } else {
+        ("Trashing", "items")
+    };
+    let frac = share(done, total);
+    Line::from(vec![
+        Span::styled(format!(" {verb} "), Style::new().reversed().red()),
+        Span::raw(format!(" {} ", spinner())),
+        Span::raw(bar(frac, 20)).yellow(),
+        Span::raw(format!(" {:>3.0}%  {done} of {total} {unit}", frac * 100.0)),
+        Span::raw("   Ctrl-C stops and quits").dim(),
+    ])
+}
+
+/// The warnings come first: a long path must not push them off the screen.
+fn confirm_line(removal: &Removal) -> Line<'static> {
+    let (what, size) = (removal.what(), human(removal.size));
+    let question = if removal.permanent {
+        format!(" PERMANENTLY, no undo: {what} ({size})?")
+    } else {
+        format!(" Move {what} ({size}) to the {}?", platform::TRASH_NAME)
+    };
+    let mut spans = vec![Span::styled(" Delete ", Style::new().reversed().red())];
+    if removal.whole_sets > 0 {
+        let n = removal.whole_sets;
+        spans.push(Span::raw(format!(" ALL COPIES of {n} duplicate(s)!")).red());
+    }
+    spans.push(Span::raw(question));
+    spans.push(Span::raw("   y yes · any other key no").dim());
+    Line::from(spans)
+}
+
 fn footer_for(app: &App, width: u16) -> Line<'static> {
     if let Some(text) = &app.input {
         return Line::from(vec![
@@ -164,16 +201,12 @@ fn footer_for(app: &App, width: u16) -> Line<'static> {
         ]);
     }
     if let Some(removal) = &app.confirm {
-        return Line::from(vec![
-            Span::styled(" Delete ", Style::new().reversed().red()),
-            Span::raw(format!(
-                " Move {} ({}) to the {}?",
-                removal.path.display(),
-                human(removal.size),
-                platform::TRASH_NAME
-            )),
-            Span::raw("   y yes · any other key no").dim(),
-        ]);
+        return confirm_line(removal);
+    }
+    if let Screen::Tree(view) = &app.screen
+        && let Some(job) = &view.removing
+    {
+        return progress_line(job.permanent, job.progress.counts());
     }
     let keys: &[(&str, &str)] = match &app.screen {
         Screen::Disks => &[
@@ -183,54 +216,61 @@ fn footer_for(app: &App, width: u16) -> Line<'static> {
             ("r", "refresh"),
             ("q", "quit"),
         ],
-        Screen::Tree(view) => match view.panel.as_deref() {
-            Some(Panel::List(list)) if list.kind == ListKind::LargestFiles => &[
-                ("↑↓", "move"),
-                ("o", "file manager"),
-                ("d", "delete"),
-                ("f/Esc", "back to the tree"),
-                ("r", "rescan"),
-                ("q", "quit"),
-            ],
-            Some(Panel::List(list)) if list.kind == ListKind::Junk => &[
-                ("↑↓", "move"),
-                ("o", "file manager"),
-                ("d", "delete"),
-                ("c/Esc", "back to the tree"),
-                ("r", "rescan"),
-                ("q", "quit"),
-            ],
-            Some(Panel::List(_)) => &[
-                ("↑↓", "move"),
-                ("o", "file manager"),
-                ("d", "delete"),
-                ("/", "edit search"),
-                ("Esc", "back to the tree"),
-                ("q", "quit"),
-            ],
-            Some(Panel::Errors(_)) => &[
-                ("↑↓", "move"),
-                ("o", "file manager"),
-                ("e/Esc", "back to the tree"),
-                ("r", "rescan"),
-                ("q", "quit"),
-            ],
-            None => &[
-                ("↑↓", "move"),
-                ("→/←", "open/close"),
-                ("/", "search"),
-                ("f", "largest files"),
-                ("c", "junk"),
-                ("o", "file manager"),
-                ("d", "delete"),
-                ("e", "errors"),
-                ("r", "rescan"),
-                ("Esc", "disks"),
-                ("q", "quit"),
-            ],
-        },
+        Screen::Tree(view) => tree_keys(view),
     };
     footer(keys, width)
+}
+
+fn tree_keys(view: &TreeView) -> &'static [(&'static str, &'static str)] {
+    match view.panel.as_deref() {
+        Some(Panel::List(list)) => list_keys(list.kind),
+        Some(Panel::Errors(_)) => &[
+            ("↑↓", "move"),
+            ("o", "file manager"),
+            ("e/Esc", "back to the tree"),
+            ("r", "rescan"),
+            ("q", "quit"),
+        ],
+        None => &[
+            ("↑↓", "move"),
+            ("→/←", "open/close"),
+            ("/", "search"),
+            ("f", "largest files"),
+            ("c", "junk"),
+            ("u", "duplicates"),
+            ("x", "mark"),
+            ("d", "trash"),
+            ("D", "delete forever"),
+            ("o", "file manager"),
+            ("e", "errors"),
+            ("r", "rescan"),
+            ("Esc", "disks"),
+            ("q", "quit"),
+        ],
+    }
+}
+
+fn list_keys(kind: ListKind) -> &'static [(&'static str, &'static str)] {
+    macro_rules! keys {
+        ($($extra:expr),*) => {
+            &[
+                ("↑↓", "move"),
+                ("o", "file manager"),
+                ("d", "trash"),
+                $($extra,)*
+                ("x", "mark"),
+                ("D", "delete forever"),
+                ("r", "rescan"),
+                ("q", "quit"),
+            ]
+        };
+    }
+    match kind {
+        ListKind::LargestFiles => keys!(("f/Esc", "back to the tree")),
+        ListKind::Junk => keys!(("c/Esc", "back to the tree")),
+        ListKind::Duplicates => keys!(("u/Esc", "back to the tree")),
+        ListKind::Search => keys!(("/", "edit search"), ("Esc", "back to the tree")),
+    }
 }
 
 /// Where the lines of a bordered list with `header` lines go, for mouse clicks.
@@ -327,9 +367,18 @@ fn draw_tree(f: &mut Frame, area: Rect, view: &mut TreeView) -> Rect {
     .areas(area);
     f.render_widget(summary(view), info);
     let total = view.root.size();
+    let comparing = view.comparing.as_ref().map(|(state, _)| state.counts());
+    let marked = marked_summary(view);
     match view.panel.as_deref_mut() {
         Some(Panel::List(items)) => {
-            draw_list(f, [list, status], items, &view.path, total);
+            let context = ListContext {
+                base: &view.path,
+                total,
+                marks: &view.marks,
+                marked,
+                comparing,
+            };
+            draw_list(f, [list, status], items, &context);
             return lines_area(list, 0);
         }
         Some(Panel::Errors(nav)) => {
@@ -353,8 +402,46 @@ fn draw_tree(f: &mut Frame, area: Rect, view: &mut TreeView) -> Rect {
     f.render_stateful_widget(table, list, &mut state);
 
     let path = tree::path_of(&view.root, &view.rows, view.selected);
-    f.render_widget(Line::from(format!(" {}", path.display())).dim(), status);
+    f.render_widget(status_line(&marked, &path), status);
     lines_area(list, 0)
+}
+
+/// How many entries are marked and what they take; empty with none.
+fn marked_summary(view: &TreeView) -> String {
+    if view.marks.is_empty() {
+        return String::new();
+    }
+    let targets = view.targets();
+    let size = targets.iter().filter_map(|p| view.size_of(p)).sum();
+    format!(
+        " {} marked ({}) · X clears ·",
+        view.marks.len(),
+        human(size)
+    )
+}
+
+fn status_line(marked: &str, path: &Path) -> Line<'static> {
+    Line::from(vec![
+        Span::raw(marked.to_owned()).yellow().bold(),
+        Span::raw(format!(" {}", path.display())).dim(),
+    ])
+}
+
+fn checkbox(marked: bool) -> Cell<'static> {
+    if marked {
+        Cell::from("[x]").yellow().bold()
+    } else {
+        Cell::from("[ ]").dim()
+    }
+}
+
+struct ListContext<'a> {
+    base: &'a Path,
+    total: u64,
+    marks: &'a BTreeSet<PathBuf>,
+    marked: String,
+    /// Files compared and to compare, while looking for duplicates.
+    comparing: Option<(u64, u64)>,
 }
 
 /// Keeps the selected line inside the `height` visible lines.
@@ -375,50 +462,60 @@ fn visible(nav: &mut ListNav, list: Rect, len: usize) -> std::ops::Range<usize> 
     nav.offset..(nav.offset + height).min(len)
 }
 
-fn draw_list(
-    f: &mut Frame,
-    [list, status]: [Rect; 2],
-    view: &mut ListView,
-    base: &Path,
-    total: u64,
-) {
+fn list_block(view: &ListView) -> Block<'static> {
     let items = &view.items;
-    let block = match view.kind {
+    let sum: u64 = items.iter().map(|i| i.size).sum();
+    match view.kind {
         ListKind::LargestFiles => {
             Block::bordered().title(format!(" Largest files ({}) ", items.len()))
         }
-        ListKind::Junk => {
-            let junk: u64 = items.iter().map(|i| i.size).sum();
-            Block::bordered()
-                .title(format!(" Junk: {}, {} ", folders(items.len()), human(junk)))
-                .title_bottom(" Rebuilt by the programs that made them when needed ")
-        }
+        ListKind::Junk => Block::bordered()
+            .title(format!(" Junk: {}, {} ", folders(items.len()), human(sum)))
+            .title_bottom(" Rebuilt by the programs that made them when needed "),
         ListKind::Search => Block::bordered().title(format!(
             " Search \"{}\": {} ",
             view.query,
             matches(items.len())
         )),
+        ListKind::Duplicates => Block::bordered()
+            .title(format!(" Duplicate files ({}) ", items.len()))
+            .title_bottom(" Same content, 1 MiB or more. Keep one copy of each set "),
+    }
+}
+
+fn empty_text(view: &ListView, comparing: Option<(u64, u64)>) -> String {
+    let text = match view.kind {
+        ListKind::LargestFiles => " No files yet.",
+        ListKind::Junk => " No junk found: no caches, build folders or temporary files.",
+        ListKind::Search if view.query.is_empty() => " Type part of a file or folder name.",
+        ListKind::Search if view.pending => " Press Enter to search the disk.",
+        ListKind::Search => " Nothing with that in its name.",
+        ListKind::Duplicates => match comparing {
+            Some((done, of)) => return format!(" Comparing files: {done} of {of}..."),
+            None => " No duplicate files of 1 MiB or more.",
+        },
     };
+    text.to_owned()
+}
+
+fn draw_list(f: &mut Frame, [list, status]: [Rect; 2], view: &mut ListView, cx: &ListContext) {
+    let block = list_block(view);
+    let items = &view.items;
     if items.is_empty() {
-        let text = match view.kind {
-            ListKind::LargestFiles => " No files yet.",
-            ListKind::Junk => " No junk found: no caches, build folders or temporary files.",
-            ListKind::Search if view.query.is_empty() => " Type part of a file or folder name.",
-            ListKind::Search if view.pending => " Press Enter to search the disk.",
-            ListKind::Search => " Nothing with that in its name.",
-        };
+        let text = empty_text(view, cx.comparing);
         f.render_widget(Paragraph::new(text).block(block), list);
         return;
     }
     let shown = visible(&mut view.nav, list, items.len());
     let rows = items[shown].iter().map(|item| {
-        let frac = share(item.size, total);
-        let path = item.path.strip_prefix(base).unwrap_or(&item.path);
+        let frac = share(item.size, cx.total);
+        let path = item.path.strip_prefix(cx.base).unwrap_or(&item.path);
         let mut name = vec![Span::raw(path.display().to_string())];
         if !item.tag.is_empty() {
             name.push(Span::raw(format!("  {}", item.tag)).dim());
         }
         Row::new(vec![
+            checkbox(cx.marks.contains(&item.path)),
             Cell::from(format!("{:>10}", human(item.size))).fg(heat(frac)),
             Cell::from(format!("{:>5.1}%", frac * 100.0)),
             Cell::from(bar(frac, 12)).fg(heat(frac)),
@@ -432,7 +529,7 @@ fn draw_list(
     let mut state = TableState::default().with_selected(Some(nav.selected - nav.offset));
     f.render_stateful_widget(table, list, &mut state);
     let path = &items[nav.selected].path;
-    f.render_widget(Line::from(format!(" {}", path.display())).dim(), status);
+    f.render_widget(status_line(&cx.marked, path), status);
 }
 
 fn draw_errors(
@@ -492,9 +589,10 @@ fn folders(n: usize) -> String {
     }
 }
 
-/// Size, share, bar, name: the tree and the largest files list line up.
-fn columns() -> [Constraint; 4] {
+/// Checkbox, size, share, bar, name: the tree and the lists line up.
+fn columns() -> [Constraint; 5] {
     [
+        Constraint::Length(CHECKBOX_WIDTH),
         Constraint::Length(11),
         Constraint::Length(6),
         Constraint::Length(12),
@@ -553,7 +651,12 @@ fn tree_row(view: &TreeView, i: usize) -> Row<'static> {
             junk::kind(n, parent, &tree::path_of(&view.root, &view.rows, i))
         })
         .flatten();
+    let marked = !view.marks.is_empty()
+        && view
+            .marks
+            .contains(&tree::path_of(&view.root, &view.rows, i));
     Row::new(vec![
+        checkbox(marked),
         Cell::from(format!("{:>10}", human(size))).fg(heat(frac)),
         Cell::from(format!("{:>5.1}%", frac * 100.0)),
         Cell::from(bar(frac, 12)).fg(heat(frac)),
@@ -608,7 +711,7 @@ mod tests {
         );
         root.children()[1].expanded.store(true, Relaxed);
         App::for_test(
-            Screen::Tree(TreeView::finished(root, 4, 3, 0.25)),
+            Screen::Tree(Box::new(TreeView::finished(root, 4, 3, 0.25))),
             Vec::new(),
         )
     }
@@ -660,12 +763,12 @@ mod tests {
  spacejunk
  /data  8.5 GiB  ·  4 files  ·  3 dirs  ·  0 errors  ·  0.25s
 ┌──────────────────────────────────────────────────────────────────────────────┐
-│   8.5 GiB  100.0% ████████████ ▾ /data/                                      │
-│   6.5 GiB   76.5% █████████▏     ▾ videos/                                   │
-│   6.0 GiB   92.3% ███████████▏       movie.mkv                               │
-│ 512.0 MiB    7.7% ▉                  clip.mp4                                │
-│   2.0 GiB   23.5% ██▉            ▸ photos/                                   │
-│   4.0 KiB    0.0%                  notes.txt                                 │
+│[ ]    8.5 GiB  100.0% ████████████ ▾ /data/                                  │
+│[ ]    6.5 GiB   76.5% █████████▏     ▾ videos/                               │
+│[ ]    6.0 GiB   92.3% ███████████▏       movie.mkv                           │
+│[ ]  512.0 MiB    7.7% ▉                  clip.mp4                            │
+│[ ]    2.0 GiB   23.5% ██▉            ▸ photos/                               │
+│[ ]    4.0 KiB    0.0%                  notes.txt                             │
 └──────────────────────────────────────────────────────────────────────────────┘
  /data
  ↑↓  move   →/←  open/close   /  search   f  largest files   c  junk   q  quit";
@@ -683,13 +786,13 @@ mod tests {
  spacejunk
  /data  8.5 GiB  ·  4 files  ·  3 dirs  ·  0 errors  ·  0.25s
 ┌ Largest files (4) ───────────────────────────────────────────────────────────┐
-│   6.0 GiB   70.6% ████████▌    videos{sep}movie.mkv                              │
-│   2.0 GiB   23.5% ██▉          photos{sep}a.jpg                                  │
-│ 512.0 MiB    5.9% ▊            videos{sep}clip.mp4                               │
-│   4.0 KiB    0.0%              notes.txt                                     │
+│[ ]    6.0 GiB   70.6% ████████▌    videos{sep}movie.mkv                          │
+│[ ]    2.0 GiB   23.5% ██▉          photos{sep}a.jpg                              │
+│[ ]  512.0 MiB    5.9% ▊            videos{sep}clip.mp4                           │
+│[ ]    4.0 KiB    0.0%              notes.txt                                 │
 └──────────────────────────────────────────────────────────────────────────────┘
  /data{sep}videos{sep}movie.mkv
- ↑↓  move   o  file manager   d  delete   f/Esc  back to the tree   q  quit"
+ ↑↓  move   o  file manager   d  trash   f/Esc  back to the tree   q  quit"
         );
         assert_eq!(lines(&buf), expected(&screen));
     }
@@ -706,7 +809,7 @@ mod tests {
             ],
         );
         App::for_test(
-            Screen::Tree(TreeView::finished(code, 2, 2, 0.1)),
+            Screen::Tree(Box::new(TreeView::finished(code, 2, 2, 0.1))),
             Vec::new(),
         )
     }
@@ -717,7 +820,7 @@ mod tests {
         let buf = render(&mut app, 80, 8);
         assert_eq!(
             lines(&buf)[4],
-            "│   3.0 MiB   75.0% █████████      ▸ node_modules/  junk: npm packages         │"
+            "│[ ]    3.0 MiB   75.0% █████████      ▸ node_modules/  junk: npm packages     │"
         );
         app.on_key(ratatui::crossterm::event::KeyCode::Char('c').into());
         let buf = render(&mut app, 80, 7);
@@ -725,10 +828,10 @@ mod tests {
  spacejunk
  /code  4.0 MiB  ·  2 files  ·  2 dirs  ·  0 errors  ·  0.10s
 ┌ Junk: 1 folder, 3.0 MiB ─────────────────────────────────────────────────────┐
-│   3.0 MiB   75.0% █████████    node_modules  npm packages                    │
+│[ ]    3.0 MiB   75.0% █████████    node_modules  npm packages                │
 └ Rebuilt by the programs that made them when needed ──────────────────────────┘
  /code/node_modules
- ↑↓  move   o  file manager   d  delete   c/Esc  back to the tree   q  quit";
+ ↑↓  move   o  file manager   d  trash   c/Esc  back to the tree   q  quit";
         let sep = std::path::MAIN_SEPARATOR.to_string();
         assert_eq!(
             lines(&buf),
@@ -749,7 +852,7 @@ mod tests {
  spacejunk
  /data  8.5 GiB  ·  4 files  ·  3 dirs  ·  0 errors  ·  0.25s
 ┌ Search "mov": 1 match ───────────────────────────────────────────────────────┐
-│   6.0 GiB   70.6% ████████▌    videos{sep}movie.mkv                              │
+│[ ]    6.0 GiB   70.6% ████████▌    videos{sep}movie.mkv                          │
 └──────────────────────────────────────────────────────────────────────────────┘
  /data{sep}videos{sep}movie.mkv
  Search  mov█   Enter browse results · Esc cancel"#
@@ -801,6 +904,41 @@ mod tests {
             path.display()
         );
         assert_eq!(lines(&buf)[11], want);
+    }
+
+    #[test]
+    fn marked_lines_are_checked_and_counted() {
+        let mut app = tree_app();
+        app.on_key(ratatui::crossterm::event::KeyCode::Down.into()); // videos/
+        app.on_key(ratatui::crossterm::event::KeyCode::Char('x').into());
+        let screen = lines(&render(&mut app, 80, 12));
+        assert!(screen[4].starts_with("│[x]"), "{}", screen[4]);
+        assert!(screen[5].starts_with("│[ ]"), "{}", screen[5]);
+        assert!(
+            screen[10].starts_with(" 1 marked (6.5 GiB)"),
+            "{}",
+            screen[10]
+        );
+    }
+
+    #[test]
+    fn permanent_delete_says_it_cannot_be_undone() {
+        let mut app = tree_app();
+        app.on_key(ratatui::crossterm::event::KeyCode::Down.into()); // videos/
+        app.on_key(ratatui::crossterm::event::KeyCode::Char('D').into());
+        let line = &lines(&render(&mut app, 80, 12))[11];
+        assert!(
+            line.starts_with(" Delete  PERMANENTLY, no undo: "),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn a_deletion_shows_a_progress_bar() {
+        let line = progress_line(true, (25, 100)).to_string();
+        assert!(line.starts_with(" Deleting "), "{line}");
+        assert!(line.contains("█████ "), "{line}");
+        assert!(line.contains(" 25%  25 of 100 entries"), "{line}");
     }
 
     #[test]
